@@ -71,3 +71,18 @@ class TestSamplingCache(unittest.TestCase):
         self.assertFalse(kernel._compiled_cache)
         kernel(logits, k, None)
         self.assertIs(kernel._compiled_cache[(False, True)], self.launch)
+
+    def test_warmup_sync_failure_preserves_only_profiled_modes(self):
+        kernel = sampler.configure_top_k_top_p(self.device, 64)
+        kernel(torch.zeros(1, 64), torch.tensor([4], dtype=torch.int32), torch.tensor([0.9]))
+        sync = self.npu.current_stream.return_value.synchronize
+        sync.side_effect = [RuntimeError("sync failed"), None]
+        with patch("vllm.v1.worker.gpu.sample.states.apply_top_k_top_p", kernel):
+            with self.assertRaisesRegex(RuntimeError, "sync failed"):
+                kernel.warmup()
+            self.assertEqual(set(kernel._compiled_cache), {(True, True)})
+            kernel.warmup()
+            kernel.warmup()
+        self.assertEqual(set(kernel._compiled_cache), {(True, True), (False, True), (True, False)})
+        self.assertEqual(sync.call_count, 2)
+        self.assertEqual(self.launch.call_count, 5)

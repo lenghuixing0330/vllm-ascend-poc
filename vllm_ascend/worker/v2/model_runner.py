@@ -423,6 +423,7 @@ class NPUModelRunner(GPUModelRunner):
         if self.compilation_config.cudagraph_mode != CUDAGraphMode.NONE:
             self._start_dump_data()
         self.model_state.prompt_logprobs_worker = self.prompt_logprobs_worker
+        self.tilelang_top_k_top_p = None
         if self.is_last_pp_rank and not self.is_pooling_model and supports_tilelang_top_k_top_p():
             from vllm_ascend.triton_kernel_overrides import kernels_registered
 
@@ -430,7 +431,7 @@ class NPUModelRunner(GPUModelRunner):
                 from vllm_ascend.ops.tilelang.top_k_top_p_sampler import configure_top_k_top_p
 
                 # MRv2 casts logits to FP32 before sampling, independently of the LM head dtype.
-                configure_top_k_top_p(self.device, self.vocab_size)
+                self.tilelang_top_k_top_p = configure_top_k_top_p(self.device, self.vocab_size)
         if HAS_TILELANG:
             layers = [
                 layer

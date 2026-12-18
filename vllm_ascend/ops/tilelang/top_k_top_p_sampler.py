@@ -39,6 +39,33 @@ class TopKTopPKernel:
         has_top_p, has_top_k = key
         return top_k_top_p_tl(vocab_size=self.vocab_size, has_top_p=has_top_p, has_top_k=has_top_k)
 
+    @torch.inference_mode()
+    def warmup(self) -> None:
+        """Launch missing modes once so TVM links the host modules before serving."""
+        from vllm.v1.worker.gpu.sample import states
+
+        # Profiling may have already launched the combined mode.
+        modes = ((False, True), (True, False), (True, True))
+        pending = [key for key in modes if key not in self._compiled_cache]
+        if not pending:
+            return
+        with torch.npu.device(self.device):
+            if torch.npu.is_current_stream_capturing():
+                raise RuntimeError("TileLang sampling warmup must run outside ACL Graph capture.")
+            logits = torch.zeros((1, self.vocab_size), dtype=torch.float32, device=self.device)
+            k = torch.full((1,), 20, dtype=torch.int32, device=self.device)
+            p = torch.full((1,), 0.95, dtype=torch.float32, device=self.device)
+            try:
+                for has_p, has_k in pending:
+                    states.apply_top_k_top_p(logits, k if has_k else None, p if has_p else None)
+                    if (has_p, has_k) not in self._compiled_cache:
+                        raise RuntimeError("V2 sampling warmup did not reach the configured TileLang kernel.")
+                torch.npu.current_stream().synchronize()
+            except Exception:
+                for key in pending:
+                    self._compiled_cache.pop(key, None)
+                raise
+
     def __call__(self, logits: torch.Tensor, top_k: torch.Tensor | None, top_p: torch.Tensor | None) -> torch.Tensor:
         if torch.npu.current_device() != self.device.index:
             raise RuntimeError("Use a separate TileLang kernel wrapper for each NPU worker device.")

@@ -171,6 +171,20 @@ def test_top_k_top_p_compiles_each_mode_on_first_use(monkeypatch):
     assert calls == modes
 
 
+def test_registered_warmup_skips_profiled_modes(launched_modes):
+    torch.npu.set_device(0)
+    device = torch.device("npu", 0)
+    kernel = configure_top_k_top_p(device, 64)
+    assert kernel is not None
+    logits = torch.arange(64, dtype=torch.float32, device=device).unsqueeze(0)
+    k = torch.full((1,), 20, dtype=torch.int32, device=device)
+    p = torch.full((1,), 0.95, dtype=torch.float32, device=device)
+    states.apply_top_k_top_p(logits, k, p)
+    kernel.warmup()
+    kernel.warmup()
+    assert sorted(launched_modes) == [(False, True), (True, False), (True, True)]
+
+
 @torch.inference_mode()
 def test_registered_top_k_top_p_graph_replay(launched_modes):
     """Capture the V2 sampling entry registered by the E2E platform hook."""

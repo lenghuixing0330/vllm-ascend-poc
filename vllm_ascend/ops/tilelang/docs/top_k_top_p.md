@@ -102,11 +102,14 @@
 - Reconfiguring the same device and vocabulary reuses the wrapper. Its cache
   keys are `(has_top_p, has_top_k)`. Row count, valid strides and sampling
   values remain dynamic.
-- Each mode compiles on its first eager call. That call may also link the
-  TVM host library. The wrapper caches the executor after a successful launch.
-  A memory profiling pass can exercise the combined mode without compiling
-  either single-filter mode. A later change in the numerical values of
-  `top_k` or `top_p` does not trigger a new specialization.
+- With `enable_jit_warmup` enabled, each sampling worker runs one FP32 row
+  through the registered V2 entry for each mode still missing after profiling
+  and generic warmup. This links the TVM host libraries before serving.
+  All three modes share one stream synchronization during this step.
+  With warmup disabled, each missing mode compiles on first use. In a
+  standard vLLM 0.35 deployment, `--enforce-eager` also disables JIT warmup.
+  To keep warmup while disabling forward graphs, set compilation mode and
+  graph mode to `NONE` and leave JIT warmup enabled.
 - Capturing the filter itself in an ACL Graph requires a prior real launch of
   that mode. Tracing and tensor subclasses such as FakeTensor use the
   `vllm_ascend::tilelang_top_k_top_p` custom op. Its fake implementation
@@ -151,7 +154,8 @@ with multiple winners in one lane, including ties that expand beyond k.
 A regression case checks the full mask for distinct logits that
 round to the same shifted value and for a true tie.
 
-The nightly tests check lazy compilation, cache reuse and cold capture rejection.
+The nightly tests check that warmup skips modes already run during profiling,
+and cover lazy compilation, cache reuse and cold capture rejection.
 They also capture the registered V2 entry on a non-default stream in each
 mode, verify that TileLang ran, and replay inputs A, B and A at fixed
 addresses. Each replay must match CANN exactly for these inputs.
