@@ -116,7 +116,7 @@ from vllm_ascend.observability.runtime_guard.hooks import (
 )
 from vllm_ascend.observability.runtime_guard.processor import RuntimeGuardProcessor
 from vllm_ascend.ops.rotary_embedding import set_cos_and_sin, update_cos_sin
-from vllm_ascend.ops.tilelang import HAS_TILELANG
+from vllm_ascend.ops.tilelang import HAS_TILELANG, supports_tilelang_top_k_top_p
 from vllm_ascend.platform import QWEN_FA3_TARGETS
 from vllm_ascend.utils import (
     create_hccl_pg_options,
@@ -423,15 +423,14 @@ class NPUModelRunner(GPUModelRunner):
         if self.compilation_config.cudagraph_mode != CUDAGraphMode.NONE:
             self._start_dump_data()
         self.model_state.prompt_logprobs_worker = self.prompt_logprobs_worker
-        if HAS_TILELANG and self.is_last_pp_rank and not self.is_pooling_model:
-            from vllm_ascend.ops.tilelang.top_k_top_p_sampler import configure_top_k_top_p
+        if self.is_last_pp_rank and not self.is_pooling_model and supports_tilelang_top_k_top_p():
+            from vllm_ascend.triton_kernel_overrides import kernels_registered
 
-            # MRv2 casts logits to FP32 before sampling, independently of the LM head dtype.
-            configure_top_k_top_p(
-                self.device,
-                self.vocab_size,
-                getattr(self, "jit_warmup_registry", None),
-            )
+            if kernels_registered():
+                from vllm_ascend.ops.tilelang.top_k_top_p_sampler import configure_top_k_top_p
+
+                # MRv2 casts logits to FP32 before sampling, independently of the LM head dtype.
+                configure_top_k_top_p(self.device, self.vocab_size)
         if HAS_TILELANG:
             layers = [
                 layer
