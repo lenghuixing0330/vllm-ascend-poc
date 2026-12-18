@@ -2,12 +2,10 @@
 
 ## Description
 
-- **Function**: Applies the sampling top-k and top-p mask to every row of the
-  logits matrix in place of the sorted reference implementation. Filtered tokens
-  become `-inf` so the following softmax assigns them zero probability. Devices
-  that expose the `SUPPORT_TILELANG` capability and have TileLang installed
-  run this operator by default; every unsupported input keeps the existing
-  aclnn / PyTorch path.
+- **Function**. Filters each row of logits by top-k, top-p or both. The kernel
+  copies retained scores and writes `-inf` at filtered positions. Model Runner V2
+  samples eagerly outside the model forward graph, even with ACL Graph replay
+  enabled. Sampling does not require `torch.compile`.
 - **Formula**: With `m = max_j x_j` and `w_i = exp(x_i - m)`:
     - top-k keeps `A_k = {i : x_i >= theta_k}`, where `theta_k` is the largest
       threshold with `|A_k| >= k`; boundary ties are all kept.
@@ -75,35 +73,48 @@
 
 ## Constraints
 
-- `vocab_size >= 64` and `vocab_size % 64 == 0`; `logits` must be contiguous on
-  the token axis (`stride(1) == 1`), while the row stride is free.
-- `logits` must be FP32. The v2 sampler copies logits into a contiguous FP32
-  buffer before applying top-k/top-p, so any other dtype would never be warmed;
-  it returns `None` instead. `top_k` must be INT32 and `top_p` FP32. Any other
-  dtype, a non-2D tensor, a row-count mismatch, or a missing owner makes
-  `try_apply_top_k_top_p` return `None` so the caller falls back.
-- NaN logits are rejected by a `T.device_assert`; `-inf` logits are valid and
-  receive zero weight.
+- V2 configures the filter on the last pipeline stage of a non-pooling model.
+  The device must expose `SUPPORT_TILELANG`. The worker needs `tilelang` with
+  Ascend support, `tile_kernels` and the vLLM dispatcher (`HAS_TRITON`) with
+  the Ascend overrides registered.
+- The registered entry returns the original logits without a launch for zero
+  rows or when both filters are absent. For a nonempty batch, the FP32 logits
+  must match the configured vocabulary, a positive multiple of 64. They require
+  `stride(1) == 1` and `stride(0) >= vocab_size`. Each supplied filter must
+  have the dtype and shape above, a positive stride and the same device as
+  the logits. The current NPU must match the worker device.
+- NaNs are unsupported. A score of `-inf` has zero weight.
+- If the wrapper is missing or the input does not match, `try_apply_top_k_top_p`
+  returns `None`. The registered entry falls back to CANN when available and
+  compatible. It uses PyTorch if `top_k` is not INT32 or `top_p` and the logits
+  have different dtypes. A custom `mask_value` also uses PyTorch and preserves
+  rows that were entirely `-inf`.
 - On-chip budget: the chunk length is
   `BD = min(8192, max(64, next_power_of_2(vocab_size)))`, the mask costs
   `vocab_size / 4` bytes of UB (`vocab_size / 64 * 4` UINT32 words), and the
   pipeline depth is capped at two stages. Vocabulary sizes that do not fit one
-  stage in UB are rejected before warmup, so the caller falls back instead of
+  stage in UB are rejected during setup, so the caller falls back instead of
   compiling. Tie counts are packed into UINT16, so a chunk must not exceed
   65535 elements. Caching uses 768 bytes per chunk. Combined filtering
   also needs one FP32 bound per chunk, with the bound array rounded up
   to 32 bytes. Caching is disabled if it would reduce the pipeline depth
   or if top-k is absent.
-- The runner calls `configure_top_k_top_p` once per worker device and vocabulary.
-  The worker registers one wrapper with the shared JIT registry. Memory profiling
-  may compile the combined mode first. Warmup compiles only the missing modes
-  before ACL Graph capture. An uncached mode during capture raises an error.
-- The wrapper binds the device and vocabulary. Its cache uses
-  `(has_top_p, has_top_k)` for P-only, K-only and combined filtering. Batch size,
-  row stride and per-row sampling values remain dynamic. A different vocabulary
-  takes the existing fallback path.
-- `torch.compile`: the wrapper allocates the FP32 output itself, so the operator
-  works under FakeTensor tracing; the kernel body is opaque to Dynamo.
+- Reconfiguring the same device and vocabulary reuses the wrapper. Its cache
+  keys are `(has_top_p, has_top_k)`. Row count, valid strides and sampling
+  values remain dynamic.
+- With `enable_jit_warmup` enabled, each sampling worker runs one FP32 row
+  through the registered V2 entry for each mode still missing after profiling
+  and generic warmup. This links the TVM host libraries before serving.
+  All three modes share one stream synchronization during this step.
+  With warmup disabled, each missing mode compiles on first use. In a
+  standard vLLM 0.35 deployment, `--enforce-eager` also disables JIT warmup.
+  To keep warmup while disabling forward graphs, set compilation mode and
+  graph mode to `NONE` and leave JIT warmup enabled.
+- Capturing the filter itself in an ACL Graph requires a prior real launch of
+  that mode. Tracing and tensor subclasses such as FakeTensor use the
+  `vllm_ascend::tilelang_top_k_top_p` custom op. Its fake implementation
+  returns output metadata without launching the kernel or updating the
+  worker's placeholder buffers.
 
 ## Origin and Differences
 
@@ -124,14 +135,16 @@
 ## Test Cases
 
 ```bash
+TORCH_DEVICE_BACKEND_AUTOLOAD=0 pytest -q tests/ut/worker/v2/test_apply_top_k_top_p.py \
+    tests/ut/ops/tilelang/test_top_k_top_p_sampler.py
 pytest -sv tests/e2e/nightly/single_node/ops/tilelang/test_top_k_top_p.py
 ```
 
-The module is guarded by
-`pytestmark = pytest.mark.skipif(not (HAS_TILELANG and is_950()), ...)` and
-compares against the aclnn operator this kernel replaces,
-`torch_npu.npu_top_k_top_p`, for FP32, vocabularies of 64, 320, 1024 and 32768 tokens, k-only,
-p-only and combined masks, extreme magnitudes, `-inf` rows and boundary ties.
+The CPU tests cover dispatch, empty batches, incompatible dtypes, custom
+mask values, cache reuse, device binding and first-launch failures. The nightly suite skips other devices and fails on Ascend 950
+if `tilelang` or `tile_kernels` is missing. It compares all three modes with
+`torch_npu.npu_top_k_top_p` on FP32 logits. Cases cover vocabulary sizes of
+64, 320, 1024 and 32768, extreme magnitudes, `-inf` rows and boundary ties.
 Top-k must retain exactly the same IDs as CANN. For top-p, rounding can
 move the cutoff. Each row may differ by at most three IDs or less than
 0.5% of the IDs retained by CANN. The test rejects ID swaps and changes
@@ -139,20 +152,22 @@ between empty and nonempty sets. It checks every retained TileLang logit
 against the input bit for bit. A multi-chunk test checks both cache limits
 with multiple winners in one lane, including ties that expand beyond k.
 A regression case checks the full mask for distinct logits that
-round to the same shifted value and for a true tie. The module also asserts warmup reuse (no recompilation at
-run time) and rejects cold ACL Graph capture.
+round to the same shifted value and for a true tie.
+
+The nightly tests check that warmup skips modes already run during profiling,
+and cover lazy compilation, cache reuse and cold capture rejection.
+They also capture the registered V2 entry on a non-default stream in each
+mode, verify that TileLang ran, and replay inputs A, B and A at fixed
+addresses. Each replay must match CANN exactly for these inputs.
 
 ## Example
 
+In an initialized V2 worker, apply top-p alone to an FP32 logits batch
+using the same registered entry as the sampler.
+
 ```python
-from vllm_ascend.ops.tilelang.top_k_top_p_sampler import try_apply_top_k_top_p
+from vllm.v1.worker.gpu.sample import states
 
-masked = try_apply_top_k_top_p(logits, top_k, top_p)  # top_k / top_p may be None
-if masked is None:
-    masked = apply_top_k_top_p_pytorch(logits, top_k, top_p)
+top_p = logits.new_full((logits.shape[0],), 0.95)
+masked = states.apply_top_k_top_p(logits, None, top_p)
 ```
-
-The wrapper selects this path whenever the device exposes
-`SUPPORT_TILELANG` and TileLang is installed; a `None` return means the input
-does not fit the specialization, so the aclnn path (or the PyTorch reference)
-runs instead.

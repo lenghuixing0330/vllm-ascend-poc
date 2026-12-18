@@ -1335,6 +1335,11 @@ class NPUWorker(GPUWorker):
                                         exc_info=True,
                                     )
 
+            # V2 samples outside the forward graph, including in eager-only runs.
+            sampler_kernel = getattr(self.model_runner, "tilelang_top_k_top_p", None)
+            if sampler_kernel is not None:
+                sampler_kernel.warmup()
+
         npugraph_memory_bytes = 0
         if not self.model_config.enforce_eager:
             npugraph_memory_bytes = self.model_runner.capture_model()

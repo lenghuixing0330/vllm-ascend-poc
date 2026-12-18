@@ -21,7 +21,8 @@ kw_module = importlib.import_module("vllm_ascend.model_executor.warmup.kernel_wa
 
 
 @pytest.mark.parametrize("enforce_eager", [False, True])
-def test_triton_warmup_follows_dummy_runs_before_capture(enforce_eager):
+@pytest.mark.parametrize("enable_jit_warmup", [False, True])
+def test_triton_warmup_follows_dummy_runs_before_capture(enforce_eager, enable_jit_warmup):
     from vllm_ascend.worker.worker import NPUWorker
 
     events: list[tuple[str] | tuple[str, int]] = []
@@ -34,7 +35,7 @@ def test_triton_warmup_follows_dummy_runs_before_capture(enforce_eager):
     worker = SimpleNamespace(
         vllm_config=SimpleNamespace(
             compilation_config=compilation_config,
-            kernel_config=SimpleNamespace(enable_jit_warmup=True),
+            kernel_config=SimpleNamespace(enable_jit_warmup=enable_jit_warmup),
         ),
         # Pinned off so this test keeps measuring the kernel_warmup / capture
         # ordering instead of the V2 Triton warmup added on top of it.
@@ -42,6 +43,7 @@ def test_triton_warmup_follows_dummy_runs_before_capture(enforce_eager):
         cache_config=SimpleNamespace(kv_cache_memory_bytes=1),
         model_runner=SimpleNamespace(
             supports_v2_triton_warmup=lambda: False,
+            tilelang_top_k_top_p=SimpleNamespace(warmup=lambda: events.append(("sampling",))),
             _dummy_run=lambda size: events.append(("dummy", size)),
             capture_model=lambda: events.append(("capture",)),
         ),
@@ -59,6 +61,8 @@ def test_triton_warmup_follows_dummy_runs_before_capture(enforce_eager):
         profile.return_value.supports.return_value = False
         NPUWorker.compile_or_warm_up_model(worker)
     expected = [("dummy", 4), ("dummy", 2), ("kernels",)]
+    if enable_jit_warmup:
+        expected.append(("sampling",))
     if not enforce_eager:
         expected.append(("capture",))
     expected.extend([("seed", 0), ("freeze_gc",)])
