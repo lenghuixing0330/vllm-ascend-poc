@@ -356,3 +356,141 @@ nmax = count(per_lane_chunk_max == row_max)
 - max tie 仍严格保留最高 token-ID 后缀。
 - `CACHE_K` 命中与不命中、不同 vocab/chunk 数、`-inf` 和极大/极小 logit。
 - 分别记录 top-k/top-p 实际搜索轮数、候选 UB 统计开销和稳态 latency，确认没有因额外分支导致普通行回退。
+
+## 8. 后续算法实验：无候选缓存的纯 top-p 加权 histogram
+
+本节讨论 top-k 不生效且不依赖候选缓存的纯 top-p 路径。它同样是独立算法实验，不属于本轮四项必要修改，也不代表当前 kernel 已实现。
+
+纯 top-p 不宜强行复用 top-k 的 top-3 候选。top-p boundary 由累计概率质量决定，当 p 接近 1 时 boundary 可能位于低 logit 区域，头部候选无法压缩主要搜索工作。此时更重要的是减少归一化后的重复全表搜索。
+
+### 8.1 当前成本来源
+
+当前纯 top-p 可以拆成：
+
+```text
+F：首遍计算 max/min 等统计
+N：第二遍计算 exp、总质量 S 和 landmark masses
+P：最多 16 轮三探针搜索，每轮重新扫描 logits
+O：最终 materialize
+```
+
+主要成本是 P 中反复读取 logits、计算 exp 并累计三个 probe 的质量。即使增加 probe 数量，也只是减少部分轮数，没有消除每轮全表扫描的结构。
+
+优化目标应从“为 top-p 增加头部候选”改为“按 logit 顺序累计质量，直接定位 boundary 所在区间”。
+
+### 8.2 用加权 radix histogram 替换 N + P
+
+第一版先保留当前首遍 F，得到稳定的 `row_max`，暂时不引入 online softmax，避免同时改变数值求和顺序。
+
+第二遍 H 同时完成原 stats 和高 8-bit histogram。对每个有效元素计算：
+
+```text
+w   = exp(x-row_max)
+key = 对完整 FP32 定义域保持 logit 顺序的整数 key
+bin = key 的高 8 bit
+```
+
+每个 bin 保存：
+
+- `mass[bin]`：该 bin 内元素的权重和。
+- `comp[bin]`：对应的补偿求和误差。
+- `count[bin]`：可选的同分或元素计数，用于辅助提前终止和 tie 处理。
+
+256 个 bin 的 `mass+comp` 约占 2 KB，与 vocab 大小无关；它保存的是固定大小的质量分布，不是随 vocab 增长的候选缓存。
+
+H 同时累计总质量 `S`、`Dmax` 等必要 stats，因此是替换当前 N，而不是额外增加一遍统计。
+
+当前 bit-key 规则分别服务于正、负符号区间，不能直接当作覆盖所有 logit 的全局 histogram 下标。该方案需要单独的完整 FP32 保序 key 映射，并明确处理符号切换、正负零和 `-inf`。
+
+### 8.3 从低位 bin 累计并定位目标区间
+
+令 `C(j)` 表示所有小于 bin j 的质量：
+
+```text
+C(j) = mass[0] + ... + mass[j-1]
+```
+
+从低 logit bin 向高 logit bin 累计，找到：
+
+```text
+C(j) <= B < C(j) + mass[j]
+```
+
+其中 `B=(1-p)S`。该条件证明 boundary 位于 bin j：
+
+- 更低的 bin 全部位于丢弃侧。
+- 更高的 bin 全部位于保留侧。
+- 只有 bin j 需要继续细化。
+
+若边界已经由现有 `partition_done`、max 同分组或同值质量条件确定，可直接结束；否则进入下一级 histogram。
+
+### 8.4 只细化目标 prefix
+
+每一级使用目标元素接下来的 8 bit：
+
+```text
+首层：key[31:24]
+二层：key[23:16]，只统计首层 prefix 匹配的元素
+三层：key[15:8]
+四层：key[7:0]
+```
+
+后续层仍可能需要读取完整 logits 来判断 prefix，但只有目标 prefix 匹配的元素需要重新计算 exp 并更新 histogram。
+
+任一 level 若满足：
+
+```text
+D(t) <= B < D(t) + E(t)
+```
+
+其中 `E(t)` 是 eligible 且 `x==t` 的同值质量，则 boundary 已精确确定为 t，无需继续到最低 bit。需要拆分同分组时，继续复用当前高 token-ID 后缀 tie quota；无需拆分时直接 materialize。
+
+完整细化到 32 bit 后得到精确 FP32 边界，因此该算法不是近似 top-p。但按 bin 分组求和会改变 FP32 求和结合顺序，仍需验证补偿求和、固定归约顺序和预算边界附近的输出一致性。
+
+### 8.5 理论扫描量与实际约束
+
+| 路径 | 搜索前统计 | 后续定位 |
+| --- | --- | --- |
+| 当前三探针 | `F+N` | 最多 16 轮，每轮全量读取 |
+| 8-bit histogram | `F+H` | 包含首层在内最多 4 个 8-bit level |
+| histogram 提前确定边界 | `F+H` | 可能 0～1 个额外 level 即结束 |
+
+后续 level 的全量 prefix 判断和仅目标元素的 exp/histogram 更新必须分开计费。减少逻辑扫描轮数不必然降低 A5 latency，关键约束包括：
+
+- Ascend 是否提供高效的 UB histogram 更新、散射或归约指令。
+- 256-bin 更新是否引入额外 bank conflict、标量化或原子竞争。
+- 目标 bin 过宽时，后续 level 的 prefix 匹配比例是否足够高。
+- 新增 key 映射、histogram 扫描和补偿求和是否抵消减少的 HBM/vexp 工作。
+
+如果缺少高效 histogram 更新实现，应保留现有三探针搜索，不应仅凭理论扫描量切换算法。
+
+### 8.6 与精确短路和 online stats 的组合顺序
+
+以下短路应与通用定位路径组合，而不是被 histogram 替代：
+
+- `p<=0`：直接保留最高 token-ID 的一个最大值，跳过 N/H 和 P。
+- 第 7 节 max 同分组：stats/H 后若 `Dmax<=B`，直接计算 max 保留数量，跳过后续细化。
+- 初始化后若已满足 `0<=B-D(L)<exp(L-row_max)`，无需进入第一轮搜索。
+- 任意 level 若同值质量已经跨过预算，立即停止并进入现有 tie output。
+
+online softmax 可以把 F 与 N/H 进一步融合，但会引入运行最大值变化时的 histogram 重缩放、额外更新开销和 FP32 求和顺序变化。建议先验证保留 F 的 histogram 原型，再独立评估 online 融合，不把两项改动绑在同一个提交中。
+
+仅把三探针扩成七探针最多从约 16 轮降到约 11 轮，同时增加比较和寄存器压力，不作为无候选缓存路径的结构性替代方案。
+
+### 8.7 推荐实验和回退顺序
+
+```text
+1. 先实现 p<=0、max 同分组和初始 partition_done 等精确短路
+2. 在单一编译 shape 上实现保留 F 的加权 histogram，替换 N+P
+3. 保留当前三探针搜索作为精确回退，并比较相同输入的 mask 和稳态 latency
+4. 仅在 histogram 原型有稳定收益后，再评估 F 与 H 的 online 融合
+```
+
+验证至少覆盖：
+
+- boundary 落在 bin 内部、bin 边界、符号切换区间和最大/最小值同分组。
+- 大量同值、唯一值、全同值、正负混合、正负零、`-inf` 和极大/极小 logit。
+- `Dmax<B`、`Dmax==B`、`Dmax>B`，以及预算恰好等于 bin 累计质量的情况。
+- 不同 vocab/chunk 数和 p 分布，特别是 p 接近 0、接近 1 的尾部边界。
+- 每个 level 的 prefix 匹配比例、vexp 次数、实际 HBM 全遍数、histogram 更新次数和稳态 latency。
+- 普通行不得因 histogram 初始化或额外分支出现明显回退；不满足预期时使用现有搜索路径。
