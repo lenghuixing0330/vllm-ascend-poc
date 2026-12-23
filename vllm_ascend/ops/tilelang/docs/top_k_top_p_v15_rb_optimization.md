@@ -638,3 +638,158 @@ root/path 保留虽使 UB 需求只随 level 数和 bin 数增长，而不随 vo
 3. **k+p joint histogram**：最后验证 root/path 复用、eligible S 推导、UB 占用和整体 latency。
 
 每个阶段都应与当前 kernel 对比输出 mask、实际扫描/更新次数和稳态 latency，并保留现有搜索回退。若 Ascend histogram 更新成本过高，应停止向下一阶段扩展，而不是以统一抽象为理由接受普通路径回退。
+
+## 10. 9a826a7308 实现审查
+
+本节对应远端提交 `9a826a730829585ad7653aa9318c56817758a6fa`（`perf(tilelang): cache candidate weights and use 16-bit BF16 top-p keys`）。该提交只修改 `top_k_top_p.py`，新增候选权重缓存和条件式 16-bit top-p key 搜索。
+
+审查方式为静态代码检查和 Python 语法检查；本地没有 TileLang/Ascend 环境，未完成 JIT、NPU 精度或稳态 latency 验证。
+
+### 10.1 必须修复：top-k-only 的零长度 UB 分配
+
+`has_top_p=False` 时：
+
+```python
+CAND_WEIGHT_ELEMS = 0
+CACHE_K = True  # has_top_k、N_CHUNKS 和原 UB 条件仍可能使其成立
+```
+
+当前分配表达式选择 `CAND_WEIGHT_ELEMS`，因此会请求：
+
+```python
+T.alloc_shared((0,), T.float32)
+```
+
+top-k-only 是独立 JIT 变体，该路径真实可达。是否报错取决于 TileLang 对零长度 buffer 的前端检查和 DCE，不应依赖其偶然行为。
+
+最小修复是仅在 `CACHE_K and has_top_p` 时使用 `CAND_WEIGHT_ELEMS`，否则分配非零 dummy 空间。更完整的修复见第 10.3 节，用独立 `CACHE_P_WEIGHTS` 同时解决可用性和 UB 回退问题。
+
+### 10.2 必须修复：UB 布局与源码分配仍不一致
+
+当前 `_ub_layout` 和 `CACHE_K` 预算需要同时覆盖以下实际声明：
+
+- `chunk_eq_ub/chunk_take_ub` 共需 `2*N_CHUNKS*FP32_BYTES`，即 `8*N_CHUNKS` 字节；当前固定布局未计入。
+- `CACHE_K=False` 时，`candidates_ub` 和 `candidate_weights_ub` 仍各声明一个 VL 大小的 FP32 fallback buffer；当前未计入这部分声明。
+- 源码声明 11 个 scalar buffer，但活跃数据流使用 9 个。`probe_masses_ub/probe_comps_ub` 仅被未调用的七探针宏引用，编译器是否消除其分配不能作为预算正确的保证。
+
+建议删除七探针死宏及两个无效 buffer，使活跃 scalar buffer 数量与 `SCALAR_STATE_BUFFERS=9` 明确一致；同时把 chunk tie buffers 和 fallback buffer 纳入布局。
+
+不能直接声称运行时一定多占用两个 scalar buffer，因为可能存在 DCE；但当前布局依赖未经验证的编译器消除行为，边界 UB 容量下可能过于乐观。修复后需要重新检查 `supports_vocab_size` 和 `CACHE_K` 的容量判定。
+
+### 10.3 拆分基础候选缓存与 top-p 权重缓存
+
+当前 `CACHE_K` 同时要求容纳每 chunk 三个候选 vector 和两个权重 vector。候选主体从三份增加到五份，缓存部分 UB 增长约 67%。
+
+大 vocab 下可能出现：
+
+```text
+原版本：候选驻留，probe 中现算 exp
+新版本：权重也放不下，导致整个 CACHE_K=False
+结果：top-k 搜索也回退到全量 HBM 扫描
+```
+
+建议拆成两个独立条件：
+
+```text
+CACHE_K
+  只决定 top1/top2/third 候选是否驻留
+
+CACHE_P_WEIGHTS
+  在 CACHE_K 基础上判断额外 top-p 权重是否放得下
+```
+
+权重放不下时仍保留候选，probe 继续现算 exp。这样新增缓存只能改善其覆盖路径，不应让原有 top-k 候选路径退化。
+
+该拆分也自然解决 top-k-only 的零长度分配：只有 `CACHE_P_WEIGHTS=True` 才需要完整权重区域，其他变体使用明确的非零 dummy 或不生成对应分配。
+
+### 10.4 消除无人使用的候选权重预计算
+
+当前只要 `CACHE_K and top_k_active and top_p_active`，就先对全部 `2*N_CHUNKS` 个候选 vector 执行 vexp 并写缓存。
+
+但真正使用缓存的 stats/probe 仍要求逐 chunk 满足：
+
+```text
+top_k_cut > chunk_third_max
+```
+
+可构造全浪费 case：整行 logits 全相同，`top_k_cut==chunk_third_max`，所有 chunk 回退全块扫描，但候选权重已全部计算且没有消费者。部分 chunk gate 失败时，对应计算同样浪费。
+
+优先将权重生成融合到 stats 的候选分支：
+
+```text
+逐 chunk 判断 gate
+→ 仅命中 gate 的 chunk 加载候选
+→ 计算并保存权重
+→ 直接使用寄存器中的权重完成 stats
+```
+
+这样可消除独立预计算遍，避免 gate 失败 chunk 的 vexp，并减少后续 stats 对候选值和权重的重复加载。
+
+若进一步希望 stats 后无需搜索时完全不写权重，需要改成“先 stats、确认 search_active 后再建缓存”；这会在需要搜索时增加候选扫描或重复 exp，必须单独实测，不能直接视为严格收益。
+
+### 10.5 BF16 探测应延后并减少重复扫描
+
+当前 BF16 可行性探测会扫描全部候选 top1/top2，再遍历所有 chunk 检查 candidate gate，然后才进入初始 `partition_done/search_active` 判断。
+
+因此即使后续无需 top-p 搜索，也已经支付全部探测成本。建议：
+
+1. 先执行 max 同分组、初始 `partition_done` 等廉价退出。
+2. 仅在确认 `search_active=True` 后探测 BF16 条件。
+3. 尽量把 chunk gate 和低 16 位检测融合进已有 stats 候选扫描，避免独立重复遍历。
+
+16-bit 路径要求全部候选值和 top-k cut 的低 16 位为零，并且所有 chunk 命中候选 gate，主要适用于 BF16-upcast FP32 输入。普通随机 FP32 logits 通常很难命中。
+
+上线前应记录实际命中率。若目标输入不是 BF16-upcast，应考虑独立编译变体或关闭该探测，而不是让所有普通 FP32 行支付额外扫描。
+
+### 10.6 已核对的正确性条件
+
+静态审查暂未找到候选覆盖或 BF16 key 压缩的可构造数值错误，依据如下：
+
+- 只有 `top_k_cut>chunk_third_max` 才走候选路径，因此每 lane 至多两个 eligible 值，top1/top2 能完整覆盖；等于 cut 时回退全块扫描。
+- 权重生成时已经应用 eligible 和 finite mask，stats/probe 中非 eligible 候选权重为零。
+- 16-bit 路径要求所有 chunk 命中候选 gate、全部候选值低 16 位为零且 top-k cut 低 16 位为零，避免不同有效值在右移后被错误合并。
+- 非负 FP32 位模式右移保持顺序，quartile 左移重建与初始边界同步压缩；`partition_done` 使用重建后的实际浮点下界。
+- top-p 下界不低于 top-k cut，最终 tie 统计继续使用同一候选集合；高 token-ID 后缀配额语义未改变。
+
+这些是静态推导，不代替服务器上的 JIT 和数值测试。特别是 int32 vmax/reduce、可变 shift 和零长度分配，需要由实际 TileLang 编译覆盖。
+
+### 10.7 现有测试没有覆盖新增路径
+
+当前 `test_top_k_top_p.py` 仅使用 vocab 64 和 320，两者均为：
+
+```text
+N_CHUNKS = 1
+CACHE_K = False
+```
+
+因此以下路径均未被现有测试执行：
+
+- 候选权重生成、cached stats 和 cached probes。
+- BF16 可行性探测和 shift=16 搜索。
+- `CACHE_K=True` 的 top-k-only 独立 JIT 变体及零长度分配。
+- 大 vocab 下新增权重导致的 UB 容量边界。
+
+至少增加 `vocab=32768` 的服务器测试，并确认目标环境实际 `CACHE_K=True`：
+
+- top-k-only 独立编译和精度。
+- 普通随机 FP32 的 k+p，覆盖权重缓存和 shift=0 回退。
+- BF16-upcast FP32，覆盖 shift=16 搜索及边界还原。
+- 全同值和局部集中分布，覆盖 candidate gate 失败及部分命中。
+- top-k 同分跨界、top-p 完整/部分同分。
+- 负 top-k cut、非负 top-p boundary，以及 boundary 为 0、1、max 的情况。
+- `p<=0`、`p>=1`、大 scale、`-inf` 和补偿求和边界。
+
+性能比较至少分别记录：候选命中率、权重缓存命中率、BF16 命中率、实际搜索轮数、候选 vexp/加载/写回次数、CACHE_K 是否因额外 UB 回退，以及稳态 latency。
+
+### 10.8 建议处理顺序
+
+```text
+1. 修复零长度分配和 UB 布局
+2. 拆分 CACHE_K 与 CACHE_P_WEIGHTS
+3. 融合候选权重生成，消除 gate 失败时的无效预计算
+4. 延后或融合 BF16 探测，并统计实际命中率
+5. 补齐大 vocab JIT/精度/性能覆盖
+6. 根据服务器结果决定是否保留两条新增优化
+```
+
+本轮审查没有修改 kernel。已有的无过滤直通、非负计数条件化、七探针死代码清理等必要项也应与上述修复协调落地，避免重复改变同一控制流。
