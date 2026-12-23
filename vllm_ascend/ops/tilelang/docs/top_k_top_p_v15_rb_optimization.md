@@ -148,3 +148,211 @@ pytest -q tests/e2e/nightly/single_node/ops/tilelang/test_top_k_top_p.py
 - 混合 batch 中同时包含激活与不激活过滤的行，验证按行直通收益。
 - 对 land 路径单独给出开启/关闭数据；没有稳定收益就不保留。
 - 除 latency 外，同时关注不同 shape 是否出现明显回退。
+
+## 7. 后续算法实验：最大值同分组快速路径
+
+本节展开一个可以从原理上跳过搜索的 case，作为后续独立算法实验，不改变第 1 节约定的本轮必要修改范围，也不代表当前 kernel 已实现该路径。
+
+核心思想不是假设输入存在大量并列值，而是用精确条件识别边界已经确定的行：命中时直接计算结果，未命中时继续现有 FP32 bit-key 搜索，不引入分布假设或近似语义。
+
+### 7.1 top-k：`k <= nmax` 时第 k 大值就是 max
+
+设一行最大值为 `max`，最大值数量为整数 `nmax`。若：
+
+```text
+k <= nmax
+```
+
+则第 k 大值必然等于 `max`，可以直接设置：
+
+```text
+top_k_cut = max
+```
+
+由于 top-k 保留所有边界同分，最终保留全部 `nmax` 个最大值，即使保留数量大于请求的 `k`。
+
+例如：
+
+```text
+logits = [8, 8, 8, 5, 4]
+k      = 2
+max    = 8
+nmax   = 3
+```
+
+因为 `k <= nmax`，无需搜索即可得到 `top_k_cut=8`，输出为：
+
+```text
+[8, 8, 8, -inf, -inf]
+```
+
+当前 `exact_k` 依赖 `count(x>=probe) == k`。上例中不存在使大于等于阈值的元素数量恰好为 2 的阈值，因此该条件不能覆盖最大值同分组跨过 k 的情况。
+
+快速路径只处理 `k<=nmax`；当 `k>nmax` 时继续现有搜索。例如同一行 `k=4` 时，第 k 大值为 5，不能使用上述结论。
+
+现有 `k==1` 直通是该条件的特例，但 `k==1` 已经跳过 top-k 搜索，新增收益主要来自 `1<k<=nmax` 的行。
+
+### 7.2 top-p：丢弃预算进入 max 同分组时无需搜索
+
+使用现有 top-p 定义：
+
+```text
+S    = 全部 eligible 权重之和
+Dmax = 所有 eligible 且严格小于 max 的权重之和
+B    = (1-p)S，p>0
+```
+
+每个最大值元素的归一化权重均为 1，因此 `S-Dmax` 就是 max 同分组的总质量。若：
+
+```text
+Dmax <= B
+```
+
+同时 `p>0` 保证 `B<S`，则有：
+
+```text
+Dmax <= B < S
+```
+
+这表示丢弃所有严格小于 max 的元素仍不足以达到预算，剩余丢弃量必须来自 max 同分组，但又不可能丢弃整个 max 同分组。因此 top-p boundary 已经确定为 `max`，无需继续缩小 FP32 key 区间。
+
+需要保留的 max 数量为：
+
+```text
+ceil(S-B) = ceil(pS)
+```
+
+若无需拆分 max 同分组，该公式自然得到保留全部 max；否则沿用现有高 token-ID 后缀选择规则。
+
+### 7.3 top-p 数值示例
+
+为避免 `exp` 产生的额外小数，直接观察最大值归一化后的权重：
+
+```text
+w = [1, 1, 1, 0.5, 0.25]
+```
+
+前三项为 max 同分组，则：
+
+```text
+S    = 3.75
+Dmax = 0.5 + 0.25 = 0.75
+```
+
+令 `p=0.4`：
+
+```text
+B = (1-p)S = 2.25
+```
+
+满足：
+
+```text
+Dmax = 0.75 <= B = 2.25 < S = 3.75
+```
+
+所以 boundary 直接确定为 `max`。保留数量为：
+
+```text
+ceil(pS) = ceil(1.5) = 2
+```
+
+按照当前高 token-ID 后缀规则，保留后两个最大值：
+
+```text
+keep mask = [0, 1, 1, 0, 0]
+```
+
+当前 `< row max` 提前退出还要求 `B-Dmax<1`，并且仅用于 `not has_top_k` 路径；前者表示剩余预算连一个 max 都无法丢弃，只能保留全部 max。本例中：
+
+```text
+B-Dmax = 1.5 >= 1
+```
+
+需要部分拆分 max 同分组，当前仍会进入通用搜索。新条件将同一原理扩展到“部分保留 max 同分组”，然后直接复用现有 tie output。
+
+若 `Dmax>B`，boundary 位于 max 以下，继续现有 top-p 搜索。
+
+### 7.4 top-k + top-p：同时跳过 top-k 搜索、stats 和 top-p 搜索
+
+仍使用：
+
+```text
+logits = [8, 8, 8, 5, 4]
+k      = 2
+p      = 0.4
+```
+
+由 `k<=nmax` 直接得到 `top_k_cut=8`，eligible 集合只剩三个最大值，其归一化权重均为 1：
+
+```text
+S = nmax = 3
+```
+
+因此无需执行通用 top-p stats，可以直接计算：
+
+```text
+ceil(pS) = ceil(0.4 * 3) = ceil(1.2) = 2
+```
+
+最终保留最高 token-ID 的两个最大值：
+
+```text
+[-inf, 8, 8, -inf, -inf]
+```
+
+当 `p<=0` 时，按当前语义保留最高 token-ID 的一个最大值。
+
+命中该组合条件后，流程由：
+
+```text
+首遍扫描 -> top-k 搜索 -> top-p stats -> top-p 搜索 -> tie output
+```
+
+缩短为：
+
+```text
+首遍扫描 -> 统计 nmax -> 直接计算 max 保留数量 -> tie output
+```
+
+### 7.5 如何低成本统计 `nmax`
+
+`CACHE_K` 首遍已经保存每个 chunk、每个 lane 的最大值。得到全局 `row_max` 后，只需在候选 UB 上统计：
+
+```text
+nmax = count(per_lane_chunk_max == row_max)
+```
+
+每个全局最大值必然也是所在 lane/chunk 的最大值，因此该计数是精确的，且不需要重新读取完整 logits。
+
+实现约束：
+
+- `nmax` 必须使用整数计数，不应通过 `S-Dmax` 的浮点结果反推。
+- `CACHE_K` 路径只需增加小规模 UB 扫描。
+- 无 `CACHE_K` 时可在首遍在线维护 max/count；不应仅为该判断额外增加一遍完整 logits 扫描。
+- 对无法可靠处理的特殊输入保留现有搜索路径。
+
+### 7.6 各路径能够消除的工作
+
+| 场景 | 快速路径条件 | 可以省掉的阶段 |
+| --- | --- | --- |
+| top-k-only | `k<=nmax` | 全部 top-k 搜索 |
+| top-p-only | stats 后满足 `Dmax<=B` | 全部 top-p 搜索；stats 仍需要 |
+| top-k + top-p | `k<=nmax` | top-k 搜索、top-p stats、top-p 搜索 |
+| top-k + top-p，其他行 | top-k 和 stats 后满足 `Dmax<=B` | 全部 top-p 搜索 |
+| 条件不成立 | 无 | 继续现有路径 |
+
+这里减少的是逻辑扫描阶段。若原搜索已经命中候选缓存，实际主要节省 UB/SIMD 工作；若原搜索需要重读 logits，才同时减少 HBM traffic。最多可跳过的搜索轮数不等于实际 A5 latency 收益，仍需按候选命中率和实际搜索轮数分别测量。
+
+### 7.7 独立验证重点
+
+该实验应独立于四项必要修改提交和 benchmark，至少覆盖：
+
+- `k<nmax`、`k==nmax`、`k>nmax`，以及现有 `k==1` 路径。
+- 唯一最大值、多个并列最大值、全部 logit 相同。
+- `Dmax<B`、`Dmax==B`、`Dmax>B`。
+- `B-Dmax<1`、`B-Dmax==1`、`B-Dmax>1`，覆盖保留全部 max 与部分拆分 max。
+- top-k + top-p 中 `k<=nmax` 时直接闭式保留，以及 `k>nmax` 时回退现有搜索。
+- max tie 仍严格保留最高 token-ID 后缀。
+- `CACHE_K` 命中与不命中、不同 vocab/chunk 数、`-inf` 和极大/极小 logit。
+- 分别记录 top-k/top-p 实际搜索轮数、候选 UB 统计开销和稳态 latency，确认没有因额外分支导致普通行回退。
