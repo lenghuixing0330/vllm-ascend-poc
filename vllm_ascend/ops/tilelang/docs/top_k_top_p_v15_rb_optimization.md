@@ -494,3 +494,147 @@ online softmax 可以把 F 与 N/H 进一步融合，但会引入运行最大值
 - 不同 vocab/chunk 数和 p 分布，特别是 p 接近 0、接近 1 的尾部边界。
 - 每个 level 的 prefix 匹配比例、vexp 次数、实际 HBM 全遍数、histogram 更新次数和稳态 latency。
 - 普通行不得因 histogram 初始化或额外分支出现明显回退；不满足预期时使用现有搜索路径。
+
+## 9. 统一框架：纯 top-k、纯 top-p 与 top-k + top-p
+
+第 8 节的加权 histogram 可以扩展为三种过滤模式共用的 radix 分层选择框架。统一的部分是 FP32 保序 key、8-bit prefix 细化、目标 bin 定位和精确 tie 终止；不统一的是 bin 载荷和累计方向。
+
+统一框架不意味着所有行都无条件计算 `count+mass`。实现必须根据 `top_k_active/top_p_active` 选择特化路径，避免纯 k 多算 exp、纯 p 多维护无用计数，或已关闭过滤的行仍建立 histogram。
+
+### 9.1 三种模式的选择度量
+
+| 模式 | bin 载荷 | 累计方向 | 选择目标 |
+| --- | --- | --- | --- |
+| 纯 top-k | `count` | 高 logit 向低 logit | 第 k 大 boundary |
+| 纯 top-p | `mass+comp` | 低 logit 向高 logit | 丢弃预算 boundary |
+| top-k + top-p | `count+mass+comp` | 先高位 count，再在 eligible 区域低位累计 mass | 依次确定 top-k cut 和 top-p cut |
+
+三条路径共享：
+
+- 完整 FP32 定义域上的保序 key 映射。
+- 每层 256-bin、最多 4 个 8-bit level 的 prefix 细化。
+- 只细化目标 bin，保留其他 bin 的粗粒度质量或计数。
+- boundary 同分组的精确终止与最终高 token-ID tie 语义。
+- 无法可靠处理或实测回退时使用现有 bit-search。
+
+### 9.2 纯 top-k：count-only histogram
+
+每个 bin 只保存：
+
+```text
+count[bin] = 该 key 区间内的元素数量
+```
+
+从高位 bin 向低位 bin 累计，定位：
+
+```text
+count_above <= k-1
+count_above + count[bin] >= k
+```
+
+随后只细化目标 bin，直到得到精确 `top_k_cut`，最终保留 `x>=top_k_cut` 的全部元素，包括边界同分。
+
+纯 k 不需要 row max、exp、质量或补偿求和。一般路径可以从 count histogram 首层直接开始，省去当前为 top-k bit-search 准备的首遍 max/candidate 统计。
+
+但以下路径仍应优先保留，因为可能比建立 root histogram 更便宜：
+
+- 无过滤或 `k` 不生效。
+- `k==1` 直通。
+- 第 7 节 `k<=nmax` 等已确定 boundary 的闭式路径；若这些检查本身需要额外扫描，则不应为了检查而抵消 histogram 收益。
+
+### 9.3 纯 top-p：mass-only histogram
+
+纯 p 使用第 8 节方案：
+
+```text
+mass[bin] = sum(exp(x-row_max))
+comp[bin] = 补偿求和状态
+```
+
+从低位向高位累计丢弃质量，定位 `D(bin)<=B<D(bin)+mass[bin]`，再只细化目标 bin。
+
+纯 p 不需要为 top-k 维护 count；若 count 仅用于某个经过证明的提前退出，应将其单独计入收益和 UB/SIMD 成本，而不是默认启用。
+
+### 9.4 top-k + top-p：joint count + mass histogram
+
+组合模式可以同时利用两种载荷，消除当前独立的 top-k bit-search 和 top-p stats。
+
+第一遍 F 仍先求稳定的 `row_max`；root histogram H 同时记录所有有效元素的：
+
+```text
+count[bin]
+mass[bin]
+comp[bin]
+```
+
+第一步使用 count 从高位向低位定位并细化得到：
+
+```text
+τk = 第 k 大 logit
+```
+
+第二步直接复用同一 histogram 的 mass 计算 top-k eligible 总质量。由于 top-k 保留全部 `x>=τk`，包括 τk 的全部同分元素：
+
+```text
+S = 所有大于 τk 的 mass 之和 + mass(τk)
+B = (1-p)S
+```
+
+因此不需要在 top-k 完成后再执行当前独立的 top-p stats N。
+
+第三步从 τk 开始向高位累计 eligible mass，定位 top-p boundary。若 top-p 目标区间已经随 top-k 路径细化，可直接复用已有层级；否则只对相应 prefix 继续做 mass 细化。
+
+整体数据关系为：
+
+```text
+同一个 root histogram
+├── count：定位并细化 τk
+└── mass：计算 eligible S，再定位并细化 τp
+```
+
+为了复用，必须保留 root 和已细化的路径节点，或在覆盖 buffer 前保存必要累计量；若每层都覆盖同一块 histogram，组合路径可能被迫重新扫描，失去联合统计收益。
+
+### 9.5 运行时特化和快速路径优先级
+
+| 行状态 | 应执行的载荷路径 |
+| --- | --- |
+| 无过滤 | 直接复制，不建 histogram |
+| 仅 top-k | count-only |
+| 仅 top-p，`p>0` | mass-only |
+| top-k + top-p，`p>0` | joint count+mass |
+| `p<=0` | 只定位 top-k/最大值，再保留一个最高 token-ID，不建 mass histogram |
+| `k==1` 等闭式 case | 优先现有快速路径 |
+| joint 条件或资源不满足 | 对应现有精确搜索回退 |
+
+即使 kernel 编译期同时包含 `has_top_k/has_top_p`，也不能据此对每行都执行 joint exp+mass。运行时 `top_p_active=False` 时应使用 count-only，运行时 `top_k_active=False` 时应使用 mass-only。
+
+### 9.6 代码复用边界
+
+适合共享的实现包括：
+
+- 保序 key 映射和 bin digit 提取。
+- prefix 匹配与目标 bin 遍历。
+- 分层 level 状态、代表值保留和精确 boundary 终止。
+- 最终 threshold/tie materialize 的公共语义。
+
+不建议用一个完全通用、每个元素都执行运行时 metric 分支的 inner loop。更合理的是生成 count-only、mass-only、joint 三条特化路径，分别计费：
+
+- count-only 的 histogram 更新和寄存器。
+- mass-only 的 exp、补偿求和和 bin 更新。
+- joint 的额外 mass 寄存器、root/path UB 占用及跨阶段复用收益。
+
+root/path 保留虽使 UB 需求只随 level 数和 bin 数增长，而不随 vocab 增长，但仍需通过 UB 容量检查和编译验证，不能仅凭理论大小假设可用。
+
+### 9.7 理论扫描结构与验证顺序
+
+在当前最多 16 轮、每轮缩小 2 bit 的搜索结构下，三种模式都可能产生重复全遍扫描。统一 radix 后，每个选择任务最多对应 4 个 8-bit level；组合模式共享 root 和重合路径，不应把两个任务简单计成两套互不共享的 4 level。
+
+这些仍是理论扫描量。实际收益依赖 histogram scatter/归约效率、prefix 匹配比例、root/path 保留成本和目标 bin 中需要重新 exp 的元素数量。
+
+推荐验证顺序：
+
+1. **纯 k count histogram**：先验证 key、prefix、计数和 top-k tie，无 exp 与浮点质量误差。
+2. **纯 p mass histogram**：再验证补偿求和、预算边界和 p 接近 0/1 的行为。
+3. **k+p joint histogram**：最后验证 root/path 复用、eligible S 推导、UB 占用和整体 latency。
+
+每个阶段都应与当前 kernel 对比输出 mask、实际扫描/更新次数和稳态 latency，并保留现有搜索回退。若 Ascend histogram 更新成本过高，应停止向下一阶段扩展，而不是以统一抽象为理由接受普通路径回退。
