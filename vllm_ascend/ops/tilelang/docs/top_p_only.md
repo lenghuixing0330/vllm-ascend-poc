@@ -21,10 +21,12 @@
   round (two bits per round, at most 16 rounds). Each probe is one SIMD pass
   over the row; the search narrows the interval and stops when the remaining
   budget is smaller than one boundary token's weight. If the boundary is
-  separated, the final mask is a threshold comparison. Otherwise one SIMD pass
-  per chunk computes the boundary-tie quota, a `T.SimtVF(threads=1)` converts
-  it to an integer, and a prefix scan selects the highest token-ID suffix.
-  A final pipelined pass writes the masked FP32 output.
+  separated, a final pipelined pass applies a threshold comparison. Otherwise
+  one SIMD pass per descending chunk counts the boundary ties, a
+  `T.SimtVF(threads=1)` converts the quota to an integer, a prefix scan selects
+  the highest token-ID suffix, and the masked chunk is written directly.
+  Boundary-tie rows need no full-vocabulary mask buffer and no separate final
+  output pass.
 - **Supported products**: 950PR&950DT Products.
 
 ## Parameters
@@ -39,9 +41,8 @@
 
 - `vocab_size >= 64` and `vocab_size % 64 == 0`; the row-local chunk size is
   `min(8192, max(64, next_power_of_2(vocab_size)))`. `supports_vocab_size`
-  checks that one chunk, the mask and the scalar state fit in UB before a
-  compile key is requested. One or two pipeline stages are chosen from the
-  remaining UB.
+  checks that one chunk and the scalar state fit in UB before a compile key is
+  requested. Up to four pipeline stages are chosen from the remaining UB.
 - `logits` must be FP32; any other dtype, a non-2D tensor, a non-unit inner
   stride, overlapping/non-dense rows, a wrong `top_p` dtype/shape/device or a
   missing owner makes `try_apply_top_p_only` return `None` without touching
@@ -79,6 +80,15 @@
 
 ## Measured results (Ascend 950, V=129280, p=0.95)
 
+- After the boundary-tie output fusion and four-stage pipeline change
+  (2026-12-26), a same-run 400-case msprof kernel-duration matrix
+  (V=32000/129280/151936/248320 x zipf/normal/tail/bf16 x BS=1/8/64/256/512 x
+  p=0.1/0.5/0.9/0.95/0.99, 3 seeds x 30 replays) against the original
+  `top_p_only.py` gave median **1.027x** speedup and **348/400** cases faster.
+  By distribution: bf16 1.043x, tail 1.042x, normal 1.012x, zipf 1.012x.
+  The output masks were bit-identical to the original kernel on all 400
+  configurations; the existing e2e (5 passed) and dispatch UT (13 passed)
+  also passed.
 - On the 108 `ds-topp` container, a same-run 4-distribution x 9-batch matrix
   against CANN and PR25858 gave a median P50 speedup of **2.25x over CANN**
   (31/36 cases faster) and **3.77x over PR25858** (36/36 cases faster).
