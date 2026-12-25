@@ -109,6 +109,30 @@ def test_topk_topp_default_mask_value_masks_with_neg_inf(monkeypatch):
     assert out.tolist() == [[4.0, float("-inf"), 3.0, float("-inf")]]
 
 
+def test_topk_topp_pure_p_tilelang_path_only_owns_top_p_only_calls(monkeypatch):
+    monkeypatch.setattr(topk_topp_impl_module, "HAS_TILELANG", True)
+    monkeypatch.setattr(topk_topp_impl_module, "_USE_NPU_TOP_K_TOP_P", False)
+    from vllm_ascend.ops.tilelang import top_p_only_sampler
+
+    sentinel = object()
+    calls = []
+
+    def fake_top_p_only(logits, top_p):
+        calls.append(top_p)
+        return sentinel
+
+    monkeypatch.setattr(top_p_only_sampler, "try_apply_top_p_only", fake_top_p_only)
+    logits = torch.zeros((2, 8))
+    top_p = torch.ones(2)
+    impl = TRITON_KERNEL_OVERRIDES[_TOP_K_TOP_P_TARGET]
+    assert impl(logits, None, top_p) is sentinel
+    assert len(calls) == 1
+    # A top-k call must stay on the existing path and never enter the new
+    # top-p-only operator.
+    impl(logits, torch.tensor([2, 2]), top_p)
+    assert len(calls) == 1
+
+
 @pytest.mark.parametrize(
     "device_type", [AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5, AscendDeviceType._310P, None]
 )
