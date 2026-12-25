@@ -14,6 +14,11 @@ from vllm_ascend.ops.tilelang import HAS_TILELANG
 
 _Mode = tuple[bool, bool]  # (has_top_p, has_top_k)
 
+# The PR26255 sort-free pure-p kernel uses one block per row. Measured on
+# V=129280, p=.95: at rows32 the split path was 144 us vs 154 us for pure-p;
+# at rows64 v24 took 217 us vs 153 us for pure-p (1.42x faster). Switch at 64.
+PURE_TOP_P_MIN_ROWS = 64
+
 
 class TopKTopPKernel:
     """One lazy TileLang factory per worker device and vocabulary."""
@@ -23,8 +28,10 @@ class TopKTopPKernel:
     def __init__(self, device: torch.device, vocab_size: int):
         self.device = device
         self.vocab_size = vocab_size
-        self._compiled_cache: dict[_Mode, Any] = {}
+        self._compiled_cache: dict[tuple[_Mode, int], Any] = {}
+        self._pure_p_executor: Any = None
         self._disabled: tuple[torch.Tensor, torch.Tensor] | None = None
+        self._workspaces: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
         self._device_index: int | None = None
         with torch.npu.device(device):
             self._check_device()
@@ -48,10 +55,43 @@ class TopKTopPKernel:
         with torch.npu.device(self.device):
             return make_top_k_top_p_jit() if supports_vocab_size(self.vocab_size) else None
 
+    @cached_property
+    def pure_p_jit(self):
+        # Defer compiler import and UB checks until the first pure-p call.
+        try:
+            from vllm_ascend.ops.tilelang.top_p_only import make_pure_top_p_jit
+            from vllm_ascend.ops.tilelang.top_p_only import supports_vocab_size as pure_p_supports_vocab_size
+        except ModuleNotFoundError as exc:
+            if exc.name not in {"tile_kernels", "tilelang", "tilelang.ascend", "tilelang.ascend.language"}:
+                raise
+            return None
+        with torch.npu.device(self.device):
+            return make_pure_top_p_jit() if pure_p_supports_vocab_size(self.vocab_size) else None
+
     def run(self, logits: torch.Tensor, top_k: torch.Tensor | None, top_p: torch.Tensor | None) -> torch.Tensor | None:
         self._check_device()
+        rows = logits.shape[0]
+        if top_k is None and top_p is not None and rows >= PURE_TOP_P_MIN_ROWS:
+            jit = self.pure_p_jit
+            if jit is None:
+                return None
+            if self._pure_p_executor is None:
+                with torch.npu.device(self.device):
+                    # The lazy JIT takes only static arguments and returns an executor.
+                    self._pure_p_executor = jit(self.vocab_size)
+            output = logits.new_empty(logits.shape)
+            self._pure_p_executor(logits, top_p, output)
+            return output
         mode = (top_p is not None, top_k is not None)
-        executor = self._compiled_cache.get(mode)
+        try:
+            from vllm_ascend.ops.tilelang.top_k_top_p import split_count, workspace_bins
+        except ModuleNotFoundError as exc:
+            if exc.name not in {"tile_kernels", "tilelang", "tilelang.ascend", "tilelang.ascend.language"}:
+                raise
+            return None
+        splits = split_count(rows, self.vocab_size)
+        cache_key = (mode, splits)
+        executor = self._compiled_cache.get(cache_key)
         cold = executor is None
         if cold:
             jit = self.jit
@@ -59,18 +99,25 @@ class TopKTopPKernel:
                 return None
             with torch.npu.device(self.device):
                 # The lazy JIT takes only static arguments and returns an executor.
-                executor = jit(self.vocab_size, *mode)
+                executor = jit(self.vocab_size, *mode, splits)
 
         if top_p is None or top_k is None:
-            rows = logits.shape[0]
             if self._disabled is None or self._disabled[0].numel() < rows:
                 self._disabled = (logits.new_empty(rows), logits.new_empty(rows, dtype=torch.int32))
             top_p = self._disabled[0][:rows] if top_p is None else top_p
             top_k = self._disabled[1][:rows] if top_k is None else top_k
+        workspaces = self._workspaces.get(rows)
+        if workspaces is None:
+            bins = workspace_bins(rows, self.vocab_size)
+            workspaces = (
+                logits.new_empty((rows, 16, bins), dtype=torch.int32),
+                logits.new_empty((rows, 16, bins), dtype=torch.float32),
+            )
+            self._workspaces[rows] = workspaces
         output = logits.new_empty(logits.shape)
-        executor(logits, top_p, top_k, output)
+        executor(logits, top_p, top_k, workspaces[0], workspaces[1], output)
         if cold:
-            self._compiled_cache[mode] = executor
+            self._compiled_cache[cache_key] = executor
         return output
 
 
