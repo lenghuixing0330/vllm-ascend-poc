@@ -23,7 +23,7 @@ class TopPOnlyKernel:
         self.vocab_size = vocab_size
         self._executor: Any = None
         self._normal_executor: Any = None
-        self._split_executors: dict[int, Any] = {}
+        self._split_executor: Any = None
         self._device_index: int | None = None
         with torch.npu.device(device):
             self._check_device()
@@ -50,7 +50,7 @@ class TopPOnlyKernel:
     @cached_property
     def split_jit(self):
         # Small row counts leave most AIV cores idle. Split each row across
-        # multiple blocks and reduce the search masses through a workspace.
+        # eight blocks and reduce the search masses through a workspace.
         try:
             from vllm_ascend.ops.tilelang.top_p_only_split import (
                 SPLIT_WORK_STRIDE,
@@ -64,20 +64,6 @@ class TopPOnlyKernel:
         with torch.npu.device(self.device):
             return make_top_p_only_split_jit() if supports_vocab_size(self.vocab_size) else None
 
-    @cached_property
-    def num_vector_cores(self) -> int:
-        return int(torch.npu.get_device_properties(self.device).vector_core_num)
-
-    def split_count(self, rows: int) -> int:
-        # Use a power-of-two group count so each batch size compiles at most
-        # one of four variants (64/32/16/8 on a 64-AIV device).
-        slots = self.num_vector_cores // rows
-        if slots < 2:
-            return 0
-        # Above eight groups the per-round cross-core reduction overhead grows
-        # faster than the saved scan work (16 groups is already break-even).
-        return min(8, 1 << (slots.bit_length() - 1))
-
     def run(self, logits: torch.Tensor, top_p: torch.Tensor) -> torch.Tensor | None:
         self._check_device()
         jit = self.jit
@@ -86,22 +72,18 @@ class TopPOnlyKernel:
         output = logits.new_empty(logits.shape)
         rows = logits.shape[0]
         if rows <= 8 and self.vocab_size >= 120000:
-            splits = self.split_count(rows)
-            if splits:
-                from vllm_ascend.ops.tilelang.top_p_only_split import SPLIT_WORK_STRIDE
+            from vllm_ascend.ops.tilelang.top_p_only_split import SPLIT_GROUPS, SPLIT_WORK_STRIDE
 
-                executor = self._split_executors.get(splits)
-                if executor is None:
-                    split_jit = self.split_jit
-                    if split_jit is None:
-                        return None
-                    with torch.npu.device(self.device):
-                        executor = split_jit(self.vocab_size, splits)
-                    self._split_executors[splits] = executor
-                workspace = logits.new_empty(rows * splits * SPLIT_WORK_STRIDE)
-                executor(logits, top_p, output, workspace)
-                self._executor = executor
-                return output
+            if self._split_executor is None:
+                split_jit = self.split_jit
+                if split_jit is None:
+                    return None
+                with torch.npu.device(self.device):
+                    self._split_executor = split_jit(self.vocab_size, SPLIT_GROUPS)
+            workspace = logits.new_empty(rows * SPLIT_GROUPS * SPLIT_WORK_STRIDE)
+            self._split_executor(logits, top_p, output, workspace)
+            self._executor = self._split_executor
+            return output
         if self._normal_executor is None:
             with torch.npu.device(self.device):
                 # The lazy JIT takes only static arguments and returns an executor.

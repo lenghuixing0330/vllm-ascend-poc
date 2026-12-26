@@ -26,6 +26,10 @@ MAX_PREFIX_COUNT = (1 << (UINT16_BYTES * 8)) - 1
 FLOAT_ABS_MASK = 0x7FFFFFFF
 COUNT_BOUND_MARGIN = 2.0
 SCALAR_STATE_BUFFERS = 9
+# One 48-float workspace block per split: [0:16) search-mass ping-pong,
+# [16:24) max/min partials, [24:32) total/compensation partials,
+# [32:40) boundary-equal count. The rest pads records to 32-byte alignment.
+SPLIT_GROUPS = 8
 SPLIT_WORK_STRIDE = 48
 SPLIT_PARTIAL_RECORD_FLOATS = 8
 SPLIT_MAX_PARTIAL_OFFSET = 16
@@ -131,6 +135,11 @@ def _build_pure_top_p_split(vocab_size: int, splits: int) -> Any:
     assert SPLIT_TIE_COUNT_OFFSET < SPLIT_WORK_STRIDE
     assert NUM_STAGES >= 1, (
         f"pure top-p with {vocab_size=} needs {required_ub_bytes} bytes of UB for one stage, got {ub_bytes}"
+    )
+    assert required_ub_bytes + splits * SPLIT_WORK_STRIDE * FP32_BYTES <= ub_bytes, (
+        f"pure top-p with {vocab_size=} needs "
+        f"{required_ub_bytes + splits * SPLIT_WORK_STRIDE * FP32_BYTES} bytes incl. reduce_ub, "
+        f"got {ub_bytes}"
     )
 
     @T.macro
@@ -461,359 +470,358 @@ def _build_pure_top_p_split(vocab_size: int, splits: int) -> Any:
             T.device_assert(stats_ub[0] == stats_ub[0], "NaN logits are not supported")
 
             boundary_ub[0] = neg_inf
-            if True:  # split-v: every block executes the setup so barriers are uniform
-                # Group by raw logit. Use exp weights only to measure the
-                # discarded tail. Mass slots hold the total, budget, lower
-                # bound, three probes, and upper bound, respectively.
-                stats_ub[2] = 0.0
-                masses_ub[0] = 0.0
+            # Group by raw logit. Use exp weights only to measure the
+            # discarded tail. Mass slots hold the total, budget, lower
+            # bound, three probes, and upper bound, respectively.
+            stats_ub[2] = 0.0
+            masses_ub[0] = 0.0
+            for kk in T.serial(SEGMENT_CHUNKS):
+                chunk_base = seg_base + kk * BD
+                length = T.min(BD, seg_end - chunk_base)
+                if length > 0:
+                    load_logits_chunk(logits, row, chunk_base, length, work_ub)
+                    accumulate_top_p_stats(0, length // VL, work_ub, stats_ub, masses_ub)
+            work_ub[0] = masses_ub[0]
+            work_ub[1] = stats_ub[2]
+            with T.Task():
+                T.copy(
+                    work_ub[:SPLIT_PARTIAL_RECORD_FLOATS],
+                    workspace[
+                        wb + SPLIT_TOTAL_PARTIAL_OFFSET : wb
+                        + SPLIT_TOTAL_PARTIAL_OFFSET
+                        + SPLIT_PARTIAL_RECORD_FLOATS
+                    ],
+                )
+                T.evaluate(T.call_extern("handle", "tl_cross_core_barrier_4"))
+            for ss in T.serial(splits):
+                source_base = (row * splits + ss) * SPLIT_WORK_STRIDE
+                ub_base = ss * SPLIT_WORK_STRIDE
+                T.copy(
+                    workspace[
+                        source_base + SPLIT_TOTAL_PARTIAL_OFFSET : source_base
+                        + SPLIT_TOTAL_PARTIAL_OFFSET
+                        + SPLIT_PARTIAL_RECORD_FLOATS
+                    ],
+                    reduce_ub[
+                        ub_base + SPLIT_TOTAL_PARTIAL_OFFSET : ub_base
+                        + SPLIT_TOTAL_PARTIAL_OFFSET
+                        + SPLIT_PARTIAL_RECORD_FLOATS
+                    ],
+                )
+            with T.SimtVF(threads=1):
+                total = T.alloc_var(T.float32, 0.0)
+                lost = T.alloc_var(T.float32, 0.0)
+                prev = T.alloc_var(T.float32, 0.0)
+                addend = T.alloc_var(T.float32, 0.0)
+                for ss in T.serial(splits):
+                    if ss * SEGMENT_SIZE < vocab_size:
+                        addend = (
+                            reduce_ub[ss * SPLIT_WORK_STRIDE + SPLIT_TOTAL_PARTIAL_OFFSET]
+                            - reduce_ub[ss * SPLIT_WORK_STRIDE + SPLIT_TOTAL_COMP_OFFSET]
+                            - lost
+                        )
+                        prev = total
+                        total = prev + addend
+                        lost = (total - prev) - addend
+                masses_ub[0] = total
+                stats_ub[2] = lost
+
+            # At p=0 retain one maximum, even for very large tied rows.
+            masses_ub[1] = T.if_then_else(
+                requested_top_p <= 0.0, T.max(0.0, masses_ub[0] - 1.0), (1.0 - requested_top_p) * masses_ub[0]
+            )
+            # Ordered int32 keys cover both signs without a pivot.
+            # Negative values use -abs(bits); both zero encodings map to 0.
+            min_bits = T.reinterpret("int32", stats_ub[7])
+            max_bits = T.reinterpret("int32", stats_ub[0])
+            search_bounds_ub[0] = T.if_then_else(min_bits < 0, -(min_bits & FLOAT_ABS_MASK), min_bits)
+            max_key = T.if_then_else(max_bits < 0, -(max_bits & FLOAT_ABS_MASK), max_bits)
+            search_bounds_ub[1] = max_key + 1
+            masses_ub[2] = 0.0
+            masses_ub[6] = masses_ub[0]
+            bounds_ub[0] = stats_ub[7]
+            if requested_top_p <= 0.0:
+                search_bounds_ub[0] = max_key
+                bounds_ub[0] = stats_ub[0]
+            with T.SimdVF():
+                full = T.simd.pset(FP32_BITS)
+                one = T.simd.pset(FP32_BITS, "PAT_VL1")
+                pivot = T.simd.vld(bounds_ub[0], "BRC_B32")
+                maximum = T.simd.vld(stats_ub[0], "BRC_B32")
+                floor_weight = T.simd.vexp(T.simd.vsub(pivot, maximum, full), full)
+                T.simd.vsts(bounds_ub[2], floor_weight, one, "ONEPT_B32")
+            search_quartiles_ub[3] = search_bounds_ub[0]
+            search_quartiles_ub[4] = 0
+            with T.SimtVF(threads=1):
+                if masses_ub[1] > 0.0:
+                    count_bound = stats_ub[0] + T.log(
+                        masses_ub[1] / T.float32(COUNT_BOUND_MARGIN * vocab_size)
+                    )
+                    count_bound_bits = T.reinterpret("int32", count_bound)
+                    count_bound_key = T.if_then_else(
+                        count_bound_bits < 0,
+                        -(count_bound_bits & FLOAT_ABS_MASK),
+                        count_bound_bits,
+                    )
+                    if count_bound_key > search_bounds_ub[0] and count_bound_key < search_bounds_ub[1]:
+                        search_quartiles_ub[3] = count_bound_key
+                        search_quartiles_ub[4] = 1
+            # Stop if the discard budget cannot cover even one candidate at the floor.
+            partition_done = T.alloc_var(T.bool, requested_top_p > 0.0 and masses_ub[0] <= 0.0)
+            search_active = T.alloc_var(
+                T.bool,
+                top_p_active
+                and not partition_done
+                and T.cast(search_bounds_ub[1], T.int64) - T.cast(search_bounds_ub[0], T.int64) > 1,
+            )
+            for round_index in T.serial(MAX_SEARCH_ROUNDS):
+                wslot = (round_index & 1) * 8
+                if search_active:
+                    with T.SimdVF():
+                        full = T.simd.pset(FP32_BITS)
+                        zero = T.simd.vdup(0.0, T.float32, full)
+                        one = T.simd.pset(FP32_BITS, "PAT_VL1")
+                        for j in T.unroll(3, explicit=True):
+                            T.simd.vsts(masses_ub[3 + j], zero, one, "ONEPT_B32")
+                            T.simd.vsts(stats_ub[3 + j], zero, one, "ONEPT_B32")
+                        if search_quartiles_ub[4] != 0:
+                            T.simd.vsts(masses_ub[7], zero, one, "ONEPT_B32")
+                            T.simd.vsts(stats_ub[6], zero, one, "ONEPT_B32")
+                    # A cross-zero key span may exceed INT32_MAX.
+                    left = T.cast(search_bounds_ub[0], T.int64)
+                    right = T.cast(search_bounds_ub[1], T.int64)
+                    width = right - left
+                    step = (width + 3) >> 2
+                    quartile = left + step
+                    search_quartiles_ub[0] = T.cast(quartile, T.int32)
+                    search_quartiles_ub[1] = T.cast(quartile + step, T.int32)
+                    search_quartiles_ub[2] = T.cast(right - step, T.int32)
+                    make_thresholds(search_quartiles_ub, quartiles_ub)
+                    if search_quartiles_ub[4] != 0:
+                        for kk in T.serial(SEGMENT_CHUNKS):
+                            chunk_base = seg_base + kk * BD
+                            length = T.min(BD, seg_end - chunk_base)
+                            if length > 0:
+                                T.copy(logits[row, chunk_base : chunk_base + length], work_ub[:length])
+                                accumulate_top_p_masses(
+                                    0,
+                                    length // VL,
+                                    True,
+                                    quartiles_ub,
+                                    work_ub,
+                                    stats_ub,
+                                    masses_ub,
+                                )
+                    else:
+                        for kk in T.serial(SEGMENT_CHUNKS):
+                            chunk_base = seg_base + kk * BD
+                            length = T.min(BD, seg_end - chunk_base)
+                            if length > 0:
+                                T.copy(logits[row, chunk_base : chunk_base + length], work_ub[:length])
+                                accumulate_top_p_masses(
+                                    0,
+                                    length // VL,
+                                    False,
+                                    quartiles_ub,
+                                    work_ub,
+                                    stats_ub,
+                                    masses_ub,
+                                )
+                with T.Task():
+                    T.copy(masses_ub[0:8], workspace[wb + wslot : wb + wslot + 8])
+                    T.evaluate(T.call_extern("handle", "tl_cross_core_barrier_4"))
+                T.copy(
+                    workspace[row * splits * SPLIT_WORK_STRIDE : (row + 1) * splits * SPLIT_WORK_STRIDE],
+                    reduce_ub[: splits * SPLIT_WORK_STRIDE],
+                )
+                if search_active:
+                    with T.SimtVF(threads=1):
+                        a3 = T.alloc_var(T.float32, 0.0)
+                        a4 = T.alloc_var(T.float32, 0.0)
+                        a5 = T.alloc_var(T.float32, 0.0)
+                        a7 = T.alloc_var(T.float32, 0.0)
+                        for ss in T.serial(splits):
+                            base_ss = ss * SPLIT_WORK_STRIDE + wslot
+                            a3 = a3 + reduce_ub[base_ss + 3]
+                            a4 = a4 + reduce_ub[base_ss + 4]
+                            a5 = a5 + reduce_ub[base_ss + 5]
+                            a7 = a7 + reduce_ub[base_ss + 7]
+                        masses_ub[3] = a3
+                        masses_ub[4] = a4
+                        masses_ub[5] = a5
+                        masses_ub[7] = a7
+                    left_hit = masses_ub[3] <= masses_ub[1]
+                    middle_hit = masses_ub[4] <= masses_ub[1]
+                    right_hit = masses_ub[5] <= masses_ub[1]
+                    search_bounds_ub[0] = T.if_then_else(
+                        left_hit,
+                        T.if_then_else(
+                            middle_hit,
+                            T.if_then_else(
+                                right_hit,
+                                search_quartiles_ub[2],
+                                search_quartiles_ub[1],
+                            ),
+                            search_quartiles_ub[0],
+                        ),
+                        search_bounds_ub[0],
+                    )
+                    bounds_ub[0] = T.if_then_else(
+                        left_hit,
+                        T.if_then_else(
+                            middle_hit,
+                            T.if_then_else(right_hit, quartiles_ub[2], quartiles_ub[1]),
+                            quartiles_ub[0],
+                        ),
+                        bounds_ub[0],
+                    )
+                    masses_ub[2] = T.if_then_else(
+                        left_hit,
+                        T.if_then_else(
+                            middle_hit,
+                            T.if_then_else(right_hit, masses_ub[5], masses_ub[4]),
+                            masses_ub[3],
+                        ),
+                        masses_ub[2],
+                    )
+                    search_bounds_ub[1] = T.if_then_else(
+                        left_hit,
+                        T.if_then_else(
+                            middle_hit,
+                            T.if_then_else(
+                                right_hit,
+                                search_bounds_ub[1],
+                                search_quartiles_ub[2],
+                            ),
+                            search_quartiles_ub[1],
+                        ),
+                        search_quartiles_ub[0],
+                    )
+                    masses_ub[6] = T.if_then_else(
+                        left_hit,
+                        T.if_then_else(
+                            middle_hit,
+                            T.if_then_else(right_hit, masses_ub[6], masses_ub[5]),
+                            masses_ub[4],
+                        ),
+                        masses_ub[3],
+                    )
+                    if search_quartiles_ub[4] != 0:
+                        if (
+                            search_quartiles_ub[3] > search_bounds_ub[0]
+                            and search_quartiles_ub[3] < search_bounds_ub[1]
+                        ):
+                            if masses_ub[7] <= masses_ub[1]:
+                                search_bounds_ub[0] = search_quartiles_ub[3]
+                                bounds_ub[0] = quartiles_ub[3]
+                                masses_ub[2] = masses_ub[7]
+                            else:
+                                search_bounds_ub[1] = search_quartiles_ub[3]
+                                masses_ub[6] = masses_ub[7]
+                        search_quartiles_ub[4] = 0
+                    with T.SimdVF():
+                        full = T.simd.pset(FP32_BITS)
+                        one = T.simd.pset(FP32_BITS, "PAT_VL1")
+                        pivot = T.simd.vld(bounds_ub[0], "BRC_B32")
+                        maximum = T.simd.vld(stats_ub[0], "BRC_B32")
+                        floor_weight = T.simd.vexp(T.simd.vsub(pivot, maximum, full), full)
+                        T.simd.vsts(bounds_ub[2], floor_weight, one, "ONEPT_B32")
+                    # The remaining budget cannot remove any kept token.
+                    slack = masses_ub[1] - masses_ub[2]
+                    partition_done = slack >= 0.0 and slack < bounds_ub[2]
+                    search_active = top_p_active and not partition_done and T.cast(
+                        search_bounds_ub[1], T.int64
+                    ) - T.cast(search_bounds_ub[0], T.int64) > 1
+            if top_p_active:
+                boundary_ub[0] = bounds_ub[0]
+                if not partition_done:
+                    need_final = False
+
+            # Boundary ties consume the remaining quota from the highest token
+            # IDs down. Exchange the boundary count per split and assign each
+            # split its contiguous share of that quota.
+            tie_path = top_p_active and not partition_done
+            local_equal = T.alloc_var(T.int32, 0)
+            if tie_path:
                 for kk in T.serial(SEGMENT_CHUNKS):
                     chunk_base = seg_base + kk * BD
                     length = T.min(BD, seg_end - chunk_base)
                     if length > 0:
-                        load_logits_chunk(logits, row, chunk_base, length, work_ub)
-                        accumulate_top_p_stats(0, length // VL, work_ub, stats_ub, masses_ub)
-                work_ub[0] = masses_ub[0]
-                work_ub[1] = stats_ub[2]
-                with T.Task():
-                    T.copy(
-                        work_ub[:SPLIT_PARTIAL_RECORD_FLOATS],
-                        workspace[
-                            wb + SPLIT_TOTAL_PARTIAL_OFFSET : wb
-                            + SPLIT_TOTAL_PARTIAL_OFFSET
-                            + SPLIT_PARTIAL_RECORD_FLOATS
-                        ],
-                    )
-                    T.evaluate(T.call_extern("handle", "tl_cross_core_barrier_4"))
+                        count_boundary_equals(
+                            logits,
+                            row,
+                            chunk_base,
+                            length,
+                            work_ub,
+                            bounds_ub[0],
+                            counts_ub,
+                        )
+                        local_equal = local_equal + counts_ub[0]
+            work_ub[0] = T.cast(local_equal, T.float32)
+            with T.Task():
+                T.copy(
+                    work_ub[:SPLIT_PARTIAL_RECORD_FLOATS],
+                    workspace[
+                        wb + SPLIT_TIE_COUNT_OFFSET : wb
+                        + SPLIT_TIE_COUNT_OFFSET
+                        + SPLIT_PARTIAL_RECORD_FLOATS
+                    ],
+                )
+                T.evaluate(T.call_extern("handle", "tl_cross_core_barrier_4"))
+            if tie_path:
                 for ss in T.serial(splits):
                     source_base = (row * splits + ss) * SPLIT_WORK_STRIDE
                     ub_base = ss * SPLIT_WORK_STRIDE
                     T.copy(
                         workspace[
-                            source_base + SPLIT_TOTAL_PARTIAL_OFFSET : source_base
-                            + SPLIT_TOTAL_PARTIAL_OFFSET
+                            source_base + SPLIT_TIE_COUNT_OFFSET : source_base
+                            + SPLIT_TIE_COUNT_OFFSET
                             + SPLIT_PARTIAL_RECORD_FLOATS
                         ],
                         reduce_ub[
-                            ub_base + SPLIT_TOTAL_PARTIAL_OFFSET : ub_base
-                            + SPLIT_TOTAL_PARTIAL_OFFSET
-                            + SPLIT_PARTIAL_RECORD_FLOATS
-                        ],
-                    )
-                with T.SimtVF(threads=1):
-                    total = T.alloc_var(T.float32, 0.0)
-                    lost = T.alloc_var(T.float32, 0.0)
-                    prev = T.alloc_var(T.float32, 0.0)
-                    addend = T.alloc_var(T.float32, 0.0)
-                    for ss in T.serial(splits):
-                        if ss * SEGMENT_SIZE < vocab_size:
-                            addend = (
-                                reduce_ub[ss * SPLIT_WORK_STRIDE + SPLIT_TOTAL_PARTIAL_OFFSET]
-                                - reduce_ub[ss * SPLIT_WORK_STRIDE + SPLIT_TOTAL_COMP_OFFSET]
-                                - lost
-                            )
-                            prev = total
-                            total = prev + addend
-                            lost = (total - prev) - addend
-                    masses_ub[0] = total
-                    stats_ub[2] = lost
-
-                # At p=0 retain one maximum, even for very large tied rows.
-                masses_ub[1] = T.if_then_else(
-                    requested_top_p <= 0.0, T.max(0.0, masses_ub[0] - 1.0), (1.0 - requested_top_p) * masses_ub[0]
-                )
-                # Ordered int32 keys cover both signs without a pivot.
-                # Negative values use -abs(bits); both zero encodings map to 0.
-                min_bits = T.reinterpret("int32", stats_ub[7])
-                max_bits = T.reinterpret("int32", stats_ub[0])
-                search_bounds_ub[0] = T.if_then_else(min_bits < 0, -(min_bits & FLOAT_ABS_MASK), min_bits)
-                max_key = T.if_then_else(max_bits < 0, -(max_bits & FLOAT_ABS_MASK), max_bits)
-                search_bounds_ub[1] = max_key + 1
-                masses_ub[2] = 0.0
-                masses_ub[6] = masses_ub[0]
-                bounds_ub[0] = stats_ub[7]
-                if requested_top_p <= 0.0:
-                    search_bounds_ub[0] = max_key
-                    bounds_ub[0] = stats_ub[0]
-                with T.SimdVF():
-                    full = T.simd.pset(FP32_BITS)
-                    one = T.simd.pset(FP32_BITS, "PAT_VL1")
-                    pivot = T.simd.vld(bounds_ub[0], "BRC_B32")
-                    maximum = T.simd.vld(stats_ub[0], "BRC_B32")
-                    floor_weight = T.simd.vexp(T.simd.vsub(pivot, maximum, full), full)
-                    T.simd.vsts(bounds_ub[2], floor_weight, one, "ONEPT_B32")
-                search_quartiles_ub[3] = search_bounds_ub[0]
-                search_quartiles_ub[4] = 0
-                with T.SimtVF(threads=1):
-                    if masses_ub[1] > 0.0:
-                        count_bound = stats_ub[0] + T.log(
-                            masses_ub[1] / T.float32(COUNT_BOUND_MARGIN * vocab_size)
-                        )
-                        count_bound_bits = T.reinterpret("int32", count_bound)
-                        count_bound_key = T.if_then_else(
-                            count_bound_bits < 0,
-                            -(count_bound_bits & FLOAT_ABS_MASK),
-                            count_bound_bits,
-                        )
-                        if count_bound_key > search_bounds_ub[0] and count_bound_key < search_bounds_ub[1]:
-                            search_quartiles_ub[3] = count_bound_key
-                            search_quartiles_ub[4] = 1
-                # Stop if the discard budget cannot cover even one candidate at the floor.
-                partition_done = T.alloc_var(T.bool, requested_top_p > 0.0 and masses_ub[0] <= 0.0)
-                search_active = T.alloc_var(
-                    T.bool,
-                    top_p_active
-                    and not partition_done
-                    and T.cast(search_bounds_ub[1], T.int64) - T.cast(search_bounds_ub[0], T.int64) > 1,
-                )
-                for round_index in T.serial(MAX_SEARCH_ROUNDS):
-                    wslot = (round_index & 1) * 8
-                    if search_active:
-                        with T.SimdVF():
-                            full = T.simd.pset(FP32_BITS)
-                            zero = T.simd.vdup(0.0, T.float32, full)
-                            one = T.simd.pset(FP32_BITS, "PAT_VL1")
-                            for j in T.unroll(3, explicit=True):
-                                T.simd.vsts(masses_ub[3 + j], zero, one, "ONEPT_B32")
-                                T.simd.vsts(stats_ub[3 + j], zero, one, "ONEPT_B32")
-                            if search_quartiles_ub[4] != 0:
-                                T.simd.vsts(masses_ub[7], zero, one, "ONEPT_B32")
-                                T.simd.vsts(stats_ub[6], zero, one, "ONEPT_B32")
-                        # A cross-zero key span may exceed INT32_MAX.
-                        left = T.cast(search_bounds_ub[0], T.int64)
-                        right = T.cast(search_bounds_ub[1], T.int64)
-                        width = right - left
-                        step = (width + 3) >> 2
-                        quartile = left + step
-                        search_quartiles_ub[0] = T.cast(quartile, T.int32)
-                        search_quartiles_ub[1] = T.cast(quartile + step, T.int32)
-                        search_quartiles_ub[2] = T.cast(right - step, T.int32)
-                        make_thresholds(search_quartiles_ub, quartiles_ub)
-                        if search_quartiles_ub[4] != 0:
-                            for kk in T.serial(SEGMENT_CHUNKS):
-                                chunk_base = seg_base + kk * BD
-                                length = T.min(BD, seg_end - chunk_base)
-                                if length > 0:
-                                    T.copy(logits[row, chunk_base : chunk_base + length], work_ub[:length])
-                                    accumulate_top_p_masses(
-                                        0,
-                                        length // VL,
-                                        True,
-                                        quartiles_ub,
-                                        work_ub,
-                                        stats_ub,
-                                        masses_ub,
-                                    )
-                        else:
-                            for kk in T.serial(SEGMENT_CHUNKS):
-                                chunk_base = seg_base + kk * BD
-                                length = T.min(BD, seg_end - chunk_base)
-                                if length > 0:
-                                    T.copy(logits[row, chunk_base : chunk_base + length], work_ub[:length])
-                                    accumulate_top_p_masses(
-                                        0,
-                                        length // VL,
-                                        False,
-                                        quartiles_ub,
-                                        work_ub,
-                                        stats_ub,
-                                        masses_ub,
-                                    )
-                    with T.Task():
-                        T.copy(masses_ub[0:8], workspace[wb + wslot : wb + wslot + 8])
-                        T.evaluate(T.call_extern("handle", "tl_cross_core_barrier_4"))
-                    T.copy(
-                        workspace[row * splits * SPLIT_WORK_STRIDE : (row + 1) * splits * SPLIT_WORK_STRIDE],
-                        reduce_ub[: splits * SPLIT_WORK_STRIDE],
-                    )
-                    if search_active:
-                        with T.SimtVF(threads=1):
-                            a3 = T.alloc_var(T.float32, 0.0)
-                            a4 = T.alloc_var(T.float32, 0.0)
-                            a5 = T.alloc_var(T.float32, 0.0)
-                            a7 = T.alloc_var(T.float32, 0.0)
-                            for ss in T.serial(splits):
-                                base_ss = ss * SPLIT_WORK_STRIDE + wslot
-                                a3 = a3 + reduce_ub[base_ss + 3]
-                                a4 = a4 + reduce_ub[base_ss + 4]
-                                a5 = a5 + reduce_ub[base_ss + 5]
-                                a7 = a7 + reduce_ub[base_ss + 7]
-                            masses_ub[3] = a3
-                            masses_ub[4] = a4
-                            masses_ub[5] = a5
-                            masses_ub[7] = a7
-                        left_hit = masses_ub[3] <= masses_ub[1]
-                        middle_hit = masses_ub[4] <= masses_ub[1]
-                        right_hit = masses_ub[5] <= masses_ub[1]
-                        search_bounds_ub[0] = T.if_then_else(
-                            left_hit,
-                            T.if_then_else(
-                                middle_hit,
-                                T.if_then_else(
-                                    right_hit,
-                                    search_quartiles_ub[2],
-                                    search_quartiles_ub[1],
-                                ),
-                                search_quartiles_ub[0],
-                            ),
-                            search_bounds_ub[0],
-                        )
-                        bounds_ub[0] = T.if_then_else(
-                            left_hit,
-                            T.if_then_else(
-                                middle_hit,
-                                T.if_then_else(right_hit, quartiles_ub[2], quartiles_ub[1]),
-                                quartiles_ub[0],
-                            ),
-                            bounds_ub[0],
-                        )
-                        masses_ub[2] = T.if_then_else(
-                            left_hit,
-                            T.if_then_else(
-                                middle_hit,
-                                T.if_then_else(right_hit, masses_ub[5], masses_ub[4]),
-                                masses_ub[3],
-                            ),
-                            masses_ub[2],
-                        )
-                        search_bounds_ub[1] = T.if_then_else(
-                            left_hit,
-                            T.if_then_else(
-                                middle_hit,
-                                T.if_then_else(
-                                    right_hit,
-                                    search_bounds_ub[1],
-                                    search_quartiles_ub[2],
-                                ),
-                                search_quartiles_ub[1],
-                            ),
-                            search_quartiles_ub[0],
-                        )
-                        masses_ub[6] = T.if_then_else(
-                            left_hit,
-                            T.if_then_else(
-                                middle_hit,
-                                T.if_then_else(right_hit, masses_ub[6], masses_ub[5]),
-                                masses_ub[4],
-                            ),
-                            masses_ub[3],
-                        )
-                        if search_quartiles_ub[4] != 0:
-                            if (
-                                search_quartiles_ub[3] > search_bounds_ub[0]
-                                and search_quartiles_ub[3] < search_bounds_ub[1]
-                            ):
-                                if masses_ub[7] <= masses_ub[1]:
-                                    search_bounds_ub[0] = search_quartiles_ub[3]
-                                    bounds_ub[0] = quartiles_ub[3]
-                                    masses_ub[2] = masses_ub[7]
-                                else:
-                                    search_bounds_ub[1] = search_quartiles_ub[3]
-                                    masses_ub[6] = masses_ub[7]
-                            search_quartiles_ub[4] = 0
-                        with T.SimdVF():
-                            full = T.simd.pset(FP32_BITS)
-                            one = T.simd.pset(FP32_BITS, "PAT_VL1")
-                            pivot = T.simd.vld(bounds_ub[0], "BRC_B32")
-                            maximum = T.simd.vld(stats_ub[0], "BRC_B32")
-                            floor_weight = T.simd.vexp(T.simd.vsub(pivot, maximum, full), full)
-                            T.simd.vsts(bounds_ub[2], floor_weight, one, "ONEPT_B32")
-                        # The remaining budget cannot remove any kept token.
-                        slack = masses_ub[1] - masses_ub[2]
-                        partition_done = slack >= 0.0 and slack < bounds_ub[2]
-                        search_active = top_p_active and not partition_done and T.cast(
-                            search_bounds_ub[1], T.int64
-                        ) - T.cast(search_bounds_ub[0], T.int64) > 1
-                if top_p_active:
-                    boundary_ub[0] = bounds_ub[0]
-                    if not partition_done:
-                        need_final = False
-
-                # Boundary ties consume the remaining quota from the highest token
-                # IDs down. Exchange the boundary count per split and assign each
-                # split its contiguous share of that quota.
-                tie_path = top_p_active and not partition_done
-                local_equal = T.alloc_var(T.int32, 0)
-                if tie_path:
-                    for kk in T.serial(SEGMENT_CHUNKS):
-                        chunk_base = seg_base + kk * BD
-                        length = T.min(BD, seg_end - chunk_base)
-                        if length > 0:
-                            count_boundary_equals(
-                                logits,
-                                row,
-                                chunk_base,
-                                length,
-                                work_ub,
-                                bounds_ub[0],
-                                counts_ub,
-                            )
-                            local_equal = local_equal + counts_ub[0]
-                work_ub[0] = T.cast(local_equal, T.float32)
-                with T.Task():
-                    T.copy(
-                        work_ub[:SPLIT_PARTIAL_RECORD_FLOATS],
-                        workspace[
-                            wb + SPLIT_TIE_COUNT_OFFSET : wb
+                            ub_base + SPLIT_TIE_COUNT_OFFSET : ub_base
                             + SPLIT_TIE_COUNT_OFFSET
                             + SPLIT_PARTIAL_RECORD_FLOATS
                         ],
                     )
-                    T.evaluate(T.call_extern("handle", "tl_cross_core_barrier_4"))
-                if tie_path:
-                    for ss in T.serial(splits):
-                        source_base = (row * splits + ss) * SPLIT_WORK_STRIDE
-                        ub_base = ss * SPLIT_WORK_STRIDE
-                        T.copy(
-                            workspace[
-                                source_base + SPLIT_TIE_COUNT_OFFSET : source_base
-                                + SPLIT_TIE_COUNT_OFFSET
-                                + SPLIT_PARTIAL_RECORD_FLOATS
-                            ],
-                            reduce_ub[
-                                ub_base + SPLIT_TIE_COUNT_OFFSET : ub_base
-                                + SPLIT_TIE_COUNT_OFFSET
-                                + SPLIT_PARTIAL_RECORD_FLOATS
-                            ],
-                        )
-                    counts_ub[1] = 0
-                    if requested_top_p <= 0.0:
-                        counts_ub[1] = 1
-                    elif bounds_ub[2] > 0.0:
-                        with T.SimtVF(threads=1):
-                            counts_ub[1] = T.max(
-                                1, T.cast(T.ceil((masses_ub[6] - masses_ub[1]) / bounds_ub[2]), T.int32)
-                            )
+                counts_ub[1] = 0
+                if requested_top_p <= 0.0:
+                    counts_ub[1] = 1
+                elif bounds_ub[2] > 0.0:
                     with T.SimtVF(threads=1):
-                        higher_count = T.alloc_var(T.int32, 0)
-                        for ss in T.serial(splits):
-                            if ss > part:
-                                higher_count = higher_count + T.cast(
-                                    reduce_ub[ss * SPLIT_WORK_STRIDE + SPLIT_TIE_COUNT_OFFSET], T.int32
-                                )
-                        counts_ub[1] = T.min(
-                            T.max(0, counts_ub[1] - higher_count),
-                            T.cast(reduce_ub[part * SPLIT_WORK_STRIDE + SPLIT_TIE_COUNT_OFFSET], T.int32),
+                        counts_ub[1] = T.max(
+                            1, T.cast(T.ceil((masses_ub[6] - masses_ub[1]) / bounds_ub[2]), T.int32)
                         )
-                    for kk in T.serial(SEGMENT_CHUNKS):
-                        # Within a split, consume boundary ties from high token
-                        # IDs down to preserve the deterministic tie rule.
-                        chunk_base = seg_base + (SEGMENT_CHUNKS - 1 - kk) * BD
-                        chunk_len = T.min(BD, seg_end - chunk_base)
-                        if chunk_len > 0:
-                            build_top_p_mask(
-                                logits,
-                                row,
-                                chunk_base,
-                                chunk_len,
-                                work_ub,
-                                bounds_ub[0],
-                                counts_ub[1],
-                                count_prefix_ub,
-                                counts_ub,
+                with T.SimtVF(threads=1):
+                    higher_count = T.alloc_var(T.int32, 0)
+                    for ss in T.serial(splits):
+                        if ss > part:
+                            higher_count = higher_count + T.cast(
+                                reduce_ub[ss * SPLIT_WORK_STRIDE + SPLIT_TIE_COUNT_OFFSET], T.int32
                             )
-                            T.copy(work_ub[:chunk_len], output[row, chunk_base : chunk_base + chunk_len])
-                    T.device_assert(counts_ub[1] <= 0, "Top-p mask retained fewer boundary ties than requested")
+                    counts_ub[1] = T.min(
+                        T.max(0, counts_ub[1] - higher_count),
+                        T.cast(reduce_ub[part * SPLIT_WORK_STRIDE + SPLIT_TIE_COUNT_OFFSET], T.int32),
+                    )
+                for kk in T.serial(SEGMENT_CHUNKS):
+                    # Within a split, consume boundary ties from high token
+                    # IDs down to preserve the deterministic tie rule.
+                    chunk_base = seg_base + (SEGMENT_CHUNKS - 1 - kk) * BD
+                    chunk_len = T.min(BD, seg_end - chunk_base)
+                    if chunk_len > 0:
+                        build_top_p_mask(
+                            logits,
+                            row,
+                            chunk_base,
+                            chunk_len,
+                            work_ub,
+                            bounds_ub[0],
+                            counts_ub[1],
+                            count_prefix_ub,
+                            counts_ub,
+                        )
+                        T.copy(work_ub[:chunk_len], output[row, chunk_base : chunk_base + chunk_len])
+                T.device_assert(counts_ub[1] <= 0, "Top-p mask retained fewer boundary ties than requested")
 
             # Restore original logits and materialize the final masked logits.
             # Tie rows already wrote their output from build_top_p_mask.
