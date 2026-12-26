@@ -123,11 +123,11 @@ def _build_pure_top_p_split(vocab_size: int, splits: int) -> Any:
     VL = VECTOR_WIDTH
     BD, NUM_STAGES, required_ub_bytes, ub_bytes = _ub_layout(vocab_size)
     assert BD <= MAX_PREFIX_COUNT
-    N_CHUNKS = T.ceildiv(vocab_size, BD)
-    assert splits >= 2
-    CHUNKS_PER_SPLIT = (vocab_size + BD - 1) // BD
-    CHUNKS_PER_SPLIT = (CHUNKS_PER_SPLIT + splits - 1) // splits
     ACC_GROUPS = 2 if vocab_size % (2 * VL) == 0 else 1
+    assert splits >= 2
+    SEGMENT_ALIGN = ACC_GROUPS * VL
+    SEGMENT_SIZE = ((vocab_size + splits - 1) // splits + SEGMENT_ALIGN - 1) // SEGMENT_ALIGN * SEGMENT_ALIGN
+    SEGMENT_CHUNKS = (SEGMENT_SIZE + BD - 1) // BD
     assert SPLIT_TIE_COUNT_OFFSET < SPLIT_WORK_STRIDE
     assert NUM_STAGES >= 1, (
         f"pure top-p with {vocab_size=} needs {required_ub_bytes} bytes of UB for one stage, got {ub_bytes}"
@@ -361,6 +361,8 @@ def _build_pure_top_p_split(vocab_size: int, splits: int) -> Any:
             T.import_source(SPLIT_CROSS_CORE_BARRIER_SOURCE)
             row = block // splits
             part = block % splits
+            seg_base = part * SEGMENT_SIZE
+            seg_end = T.min(seg_base + SEGMENT_SIZE, vocab_size)
             work_ub = T.alloc_shared((BD,), T.float32)
             counts_ub = T.alloc_shared((SCALAR_BUFFER_ELEMENTS,), T.int32)
             bounds_ub = T.alloc_shared((SCALAR_BUFFER_ELEMENTS,), T.float32)
@@ -398,12 +400,10 @@ def _build_pure_top_p_split(vocab_size: int, splits: int) -> Any:
             # The global extrema provide an exact bracket for the ordered keys.
             # Each block scans only its owned chunks; partial extrema are merged
             # through the workspace so all blocks share the same global bracket.
-            part_chunk_begin = part * CHUNKS_PER_SPLIT
-            for kk in T.serial(CHUNKS_PER_SPLIT):
-                chunk = part_chunk_begin + kk
-                if chunk < N_CHUNKS:
-                    chunk_base = chunk * BD
-                    length = T.min(BD, vocab_size - chunk_base)
+            for kk in T.serial(SEGMENT_CHUNKS):
+                chunk_base = seg_base + kk * BD
+                length = T.min(BD, seg_end - chunk_base)
+                if length > 0:
                     load_logits_chunk(logits, row, chunk_base, length, work_ub)
                     with T.SimdVF():
                         full = T.simd.pset(FP32_BITS)
@@ -467,11 +467,10 @@ def _build_pure_top_p_split(vocab_size: int, splits: int) -> Any:
                 # bound, three probes, and upper bound, respectively.
                 stats_ub[2] = 0.0
                 masses_ub[0] = 0.0
-                for kk in T.serial(CHUNKS_PER_SPLIT):
-                    chunk = part_chunk_begin + kk
-                    if chunk < N_CHUNKS:
-                        chunk_base = chunk * BD
-                        length = T.min(BD, vocab_size - chunk_base)
+                for kk in T.serial(SEGMENT_CHUNKS):
+                    chunk_base = seg_base + kk * BD
+                    length = T.min(BD, seg_end - chunk_base)
+                    if length > 0:
                         load_logits_chunk(logits, row, chunk_base, length, work_ub)
                         accumulate_top_p_stats(0, length // VL, work_ub, stats_ub, masses_ub)
                 work_ub[0] = masses_ub[0]
@@ -507,7 +506,7 @@ def _build_pure_top_p_split(vocab_size: int, splits: int) -> Any:
                     prev = T.alloc_var(T.float32, 0.0)
                     addend = T.alloc_var(T.float32, 0.0)
                     for ss in T.serial(splits):
-                        if ss * CHUNKS_PER_SPLIT < N_CHUNKS:
+                        if ss * SEGMENT_SIZE < vocab_size:
                             addend = (
                                 reduce_ub[ss * SPLIT_WORK_STRIDE + SPLIT_TOTAL_PARTIAL_OFFSET]
                                 - reduce_ub[ss * SPLIT_WORK_STRIDE + SPLIT_TOTAL_COMP_OFFSET]
@@ -591,11 +590,10 @@ def _build_pure_top_p_split(vocab_size: int, splits: int) -> Any:
                         search_quartiles_ub[2] = T.cast(right - step, T.int32)
                         make_thresholds(search_quartiles_ub, quartiles_ub)
                         if search_quartiles_ub[4] != 0:
-                            for kk in T.serial(CHUNKS_PER_SPLIT):
-                                chunk = part * CHUNKS_PER_SPLIT + kk
-                                if chunk < N_CHUNKS:
-                                    chunk_base = chunk * BD
-                                    length = T.min(BD, vocab_size - chunk_base)
+                            for kk in T.serial(SEGMENT_CHUNKS):
+                                chunk_base = seg_base + kk * BD
+                                length = T.min(BD, seg_end - chunk_base)
+                                if length > 0:
                                     T.copy(logits[row, chunk_base : chunk_base + length], work_ub[:length])
                                     accumulate_top_p_masses(
                                         0,
@@ -607,11 +605,10 @@ def _build_pure_top_p_split(vocab_size: int, splits: int) -> Any:
                                         masses_ub,
                                     )
                         else:
-                            for kk in T.serial(CHUNKS_PER_SPLIT):
-                                chunk = part * CHUNKS_PER_SPLIT + kk
-                                if chunk < N_CHUNKS:
-                                    chunk_base = chunk * BD
-                                    length = T.min(BD, vocab_size - chunk_base)
+                            for kk in T.serial(SEGMENT_CHUNKS):
+                                chunk_base = seg_base + kk * BD
+                                length = T.min(BD, seg_end - chunk_base)
+                                if length > 0:
                                     T.copy(logits[row, chunk_base : chunk_base + length], work_ub[:length])
                                     accumulate_top_p_masses(
                                         0,
@@ -738,11 +735,10 @@ def _build_pure_top_p_split(vocab_size: int, splits: int) -> Any:
                 tie_path = top_p_active and not partition_done
                 local_equal = T.alloc_var(T.int32, 0)
                 if tie_path:
-                    for kk in T.serial(CHUNKS_PER_SPLIT):
-                        chunk = part * CHUNKS_PER_SPLIT + kk
-                        if chunk < N_CHUNKS:
-                            chunk_base = chunk * BD
-                            length = T.min(BD, vocab_size - chunk_base)
+                    for kk in T.serial(SEGMENT_CHUNKS):
+                        chunk_base = seg_base + kk * BD
+                        length = T.min(BD, seg_end - chunk_base)
+                        if length > 0:
                             count_boundary_equals(
                                 logits,
                                 row,
@@ -799,13 +795,12 @@ def _build_pure_top_p_split(vocab_size: int, splits: int) -> Any:
                             T.max(0, counts_ub[1] - higher_count),
                             T.cast(reduce_ub[part * SPLIT_WORK_STRIDE + SPLIT_TIE_COUNT_OFFSET], T.int32),
                         )
-                    for kk in T.serial(CHUNKS_PER_SPLIT):
+                    for kk in T.serial(SEGMENT_CHUNKS):
                         # Within a split, consume boundary ties from high token
                         # IDs down to preserve the deterministic tie rule.
-                        chunk = part * CHUNKS_PER_SPLIT + CHUNKS_PER_SPLIT - 1 - kk
-                        if chunk < N_CHUNKS:
-                            chunk_base = chunk * BD
-                            chunk_len = T.min(BD, vocab_size - chunk_base)
+                        chunk_base = seg_base + (SEGMENT_CHUNKS - 1 - kk) * BD
+                        chunk_len = T.min(BD, seg_end - chunk_base)
+                        if chunk_len > 0:
                             build_top_p_mask(
                                 logits,
                                 row,
@@ -823,11 +818,10 @@ def _build_pure_top_p_split(vocab_size: int, splits: int) -> Any:
             # Restore original logits and materialize the final masked logits.
             # Tie rows already wrote their output from build_top_p_mask.
             if need_final:
-                for kk in T.serial(CHUNKS_PER_SPLIT):
-                    chunk = part * CHUNKS_PER_SPLIT + kk
-                    if chunk < N_CHUNKS:
-                        chunk_base = chunk * BD
-                        length = T.min(BD, vocab_size - chunk_base)
+                for kk in T.serial(SEGMENT_CHUNKS):
+                    chunk_base = seg_base + kk * BD
+                    length = T.min(BD, seg_end - chunk_base)
+                    if length > 0:
                         load_logits_chunk(logits, row, chunk_base, length, work_ub)
                         if top_p_active:
                             with T.SimdVF():
