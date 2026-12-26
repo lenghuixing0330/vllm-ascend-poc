@@ -22,6 +22,8 @@ class TopPOnlyKernel:
         self.device = device
         self.vocab_size = vocab_size
         self._executor: Any = None
+        self._normal_executor: Any = None
+        self._split_executor: Any = None
         self._device_index: int | None = None
         with torch.npu.device(device):
             self._check_device()
@@ -45,17 +47,43 @@ class TopPOnlyKernel:
         with torch.npu.device(self.device):
             return make_top_p_only_jit() if supports_vocab_size(self.vocab_size) else None
 
+    @cached_property
+    def split_jit(self):
+        # Small row counts leave most AIV cores idle. Split each row across
+        # eight blocks and reduce the search masses through a workspace.
+        try:
+            from vllm_ascend.ops.tilelang.top_p_only_split import make_top_p_only_split_jit, supports_vocab_size
+        except ModuleNotFoundError as exc:
+            if exc.name not in {"tile_kernels", "tilelang", "tilelang.ascend", "tilelang.ascend.language"}:
+                raise
+            return None
+        with torch.npu.device(self.device):
+            return make_top_p_only_split_jit() if supports_vocab_size(self.vocab_size) else None
+
     def run(self, logits: torch.Tensor, top_p: torch.Tensor) -> torch.Tensor | None:
         self._check_device()
         jit = self.jit
         if jit is None:
             return None
-        if self._executor is None:
+        output = logits.new_empty(logits.shape)
+        rows = logits.shape[0]
+        if rows <= 8 and self.vocab_size >= 120000:
+            if self._split_executor is None:
+                split_jit = self.split_jit
+                if split_jit is None:
+                    return None
+                with torch.npu.device(self.device):
+                    self._split_executor = split_jit(self.vocab_size, 8)
+            workspace = logits.new_empty(rows * 8 * 16)
+            self._split_executor(logits, top_p, output, workspace)
+            self._executor = self._split_executor
+            return output
+        if self._normal_executor is None:
             with torch.npu.device(self.device):
                 # The lazy JIT takes only static arguments and returns an executor.
-                self._executor = jit(self.vocab_size)
-        output = logits.new_empty(logits.shape)
-        self._executor(logits, top_p, output)
+                self._normal_executor = jit(self.vocab_size)
+        self._normal_executor(logits, top_p, output)
+        self._executor = self._normal_executor
         return output
 
 
