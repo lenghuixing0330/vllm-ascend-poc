@@ -51,6 +51,9 @@ def test_top_p_only_accuracy(vocab_size):
         logits = (torch.randn(rows, vocab_size, generator=generator) * scale).to(device)
         _assert_matches_cann(logits, p)
 
+    tail = torch.empty(rows, vocab_size).exponential_(1.0 / 0.4, generator=generator)
+    _assert_matches_cann((50.0 - tail).to(device), p)
+
     edge_cpu = torch.full((4, vocab_size), float("-inf"), dtype=torch.float32)
     ordered = torch.arange(vocab_size, dtype=torch.float32) * 0.5 - 100.0
     edge_cpu[0] = ordered
