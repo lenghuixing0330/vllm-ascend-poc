@@ -26,7 +26,21 @@ MAX_PREFIX_COUNT = (1 << (UINT16_BYTES * 8)) - 1
 FLOAT_ABS_MASK = 0x7FFFFFFF
 COUNT_BOUND_MARGIN = 2.0
 SCALAR_STATE_BUFFERS = 9
+SPLIT_WORK_STRIDE = 48
+SPLIT_PARTIAL_RECORD_FLOATS = 8
+SPLIT_MAX_PARTIAL_OFFSET = 16
+SPLIT_MIN_PARTIAL_OFFSET = 17
+SPLIT_TOTAL_PARTIAL_OFFSET = 24
+SPLIT_TOTAL_COMP_OFFSET = 25
+SPLIT_TIE_COUNT_OFFSET = 32
 
+
+SPLIT_CROSS_CORE_BARRIER_SOURCE = """
+__aicore__ inline void tl_cross_core_barrier_4() {
+  asc_sync_inter_arrive(PIPE_MTE3, 4);
+  asc_sync_inter_wait(PIPE_MTE2, 4);
+}
+"""
 
 @cache
 def _ub_layout(vocab_size: int) -> tuple[int, int, int, int]:
@@ -111,10 +125,10 @@ def _build_pure_top_p_split(vocab_size: int, splits: int) -> Any:
     assert BD <= MAX_PREFIX_COUNT
     N_CHUNKS = T.ceildiv(vocab_size, BD)
     assert splits >= 2
-    SPLIT_WORK_STRIDE = 16
     CHUNKS_PER_SPLIT = (vocab_size + BD - 1) // BD
     CHUNKS_PER_SPLIT = (CHUNKS_PER_SPLIT + splits - 1) // splits
     ACC_GROUPS = 2 if vocab_size % (2 * VL) == 0 else 1
+    assert SPLIT_TIE_COUNT_OFFSET < SPLIT_WORK_STRIDE
     assert NUM_STAGES >= 1, (
         f"pure top-p with {vocab_size=} needs {required_ub_bytes} bytes of UB for one stage, got {ub_bytes}"
     )
@@ -307,6 +321,31 @@ def _build_pure_top_p_split(vocab_size: int, splits: int) -> Any:
                 T.simd.vsts(work_ub[base], T.simd.vsel(raw_logits, neg_inf_vec, keep), full)
         counts_ub[1] = T.max(0, remaining - counts_ub[0])
 
+    @T.macro
+    def count_boundary_equals(
+        logits: T.Buffer,
+        row: T.int64,
+        chunk_base: T.int32,
+        length: T.int32,
+        work_ub: T.Buffer,
+        boundary: T.float32,
+        counts_ub: T.Buffer,
+    ) -> None:
+        T.copy(logits[row, chunk_base : chunk_base + length], work_ub[:length])
+        with T.SimdVF():
+            full = T.simd.pset(FP32_BITS)
+            one = T.simd.pset(FP32_BITS, "PAT_VL1")
+            zero_i32 = T.simd.vdup(0, T.int32, full)
+            one_i32 = T.simd.vdup(1, T.int32, full)
+            boundary_vec = T.simd.vdup(boundary, T.float32, full)
+            count_vec = T.simd.alloc_var(T.int32)
+            count_vec = zero_i32
+            for vector in T.serial(length // VL):
+                raw_logits = T.simd.vld(work_ub[vector * VL])
+                equal = T.simd.vcmp(raw_logits, boundary_vec, full, "eq")
+                count_vec = T.simd.vadd(count_vec, one_i32, equal, "MODE_MERGING")
+            T.simd.vsts(counts_ub[0], T.simd.vcadd(count_vec, full), one, "ONEPT_B32")
+
     @T.prim_func
     def _pure_top_p(
         logits: T.StridedTensor(
@@ -319,6 +358,7 @@ def _build_pure_top_p_split(vocab_size: int, splits: int) -> Any:
         workspace: T.Tensor((num_rows * splits * SPLIT_WORK_STRIDE,), T.float32),
     ) -> None:
         with T.Kernel(num_rows * splits) as block:
+            T.import_source(SPLIT_CROSS_CORE_BARRIER_SOURCE)
             row = block // splits
             part = block % splits
             work_ub = T.alloc_shared((BD,), T.float32)
@@ -335,6 +375,7 @@ def _build_pure_top_p_split(vocab_size: int, splits: int) -> Any:
             count_prefix_ub = T.alloc_shared((BD,), T.uint16)
             reduce_ub = T.alloc_shared((splits * SPLIT_WORK_STRIDE,), T.float32)
             T.annotate_buffer_versions({work_ub: NUM_STAGES})
+            wb = (row * splits + part) * SPLIT_WORK_STRIDE
 
             neg_inf = T.float32(float("-inf"))
             pos_inf = T.float32(float("inf"))
@@ -355,30 +396,68 @@ def _build_pure_top_p_split(vocab_size: int, splits: int) -> Any:
             stats_ub[0] = neg_inf
             stats_ub[7] = pos_inf
             # The global extrema provide an exact bracket for the ordered keys.
-            for chunk in T.Pipelined(N_CHUNKS, num_stages=NUM_STAGES):
-                chunk_base = chunk * BD
-                length = T.min(BD, vocab_size - chunk_base)
-                load_logits_chunk(logits, row, chunk_base, length, work_ub)
-                with T.SimdVF():
-                    full = T.simd.pset(FP32_BITS)
-                    one = T.simd.pset(FP32_BITS, "PAT_VL1")
-                    previous_max = T.simd.vld(stats_ub[0], "BRC_B32")
-                    chunk_min = T.simd.alloc_var(T.float32)
-                    chunk_min = T.simd.vld(stats_ub[7], "BRC_B32")
-                    chunk_max = T.simd.alloc_var(T.float32)
-                    chunk_max = T.simd.vdup(neg_inf, T.float32, full)
-                    for vector in T.serial(length // VL):
-                        values = T.simd.vld(work_ub[vector * VL])
-                        chunk_max = T.simd.vmax(chunk_max, values, full)
-                        chunk_min = T.simd.vmin(chunk_min, values, full)
-                    chunk_max = T.simd.vdupv(
-                        T.simd.vcmax(chunk_max, full),
-                        full,
-                        "POS_LOWEST",
-                    )
-                    T.simd.vsts(stats_ub[7], T.simd.vcmin(chunk_min, full), one, "ONEPT_B32")
-                    new_max = T.simd.vmax(previous_max, chunk_max, full)
-                    T.simd.vsts(stats_ub[0], new_max, one, "ONEPT_B32")
+            # Each block scans only its owned chunks; partial extrema are merged
+            # through the workspace so all blocks share the same global bracket.
+            part_chunk_begin = part * CHUNKS_PER_SPLIT
+            for kk in T.serial(CHUNKS_PER_SPLIT):
+                chunk = part_chunk_begin + kk
+                if chunk < N_CHUNKS:
+                    chunk_base = chunk * BD
+                    length = T.min(BD, vocab_size - chunk_base)
+                    load_logits_chunk(logits, row, chunk_base, length, work_ub)
+                    with T.SimdVF():
+                        full = T.simd.pset(FP32_BITS)
+                        one = T.simd.pset(FP32_BITS, "PAT_VL1")
+                        previous_max = T.simd.vld(stats_ub[0], "BRC_B32")
+                        chunk_min = T.simd.alloc_var(T.float32)
+                        chunk_min = T.simd.vld(stats_ub[7], "BRC_B32")
+                        chunk_max = T.simd.alloc_var(T.float32)
+                        chunk_max = T.simd.vdup(neg_inf, T.float32, full)
+                        for vector in T.serial(length // VL):
+                            values = T.simd.vld(work_ub[vector * VL])
+                            chunk_max = T.simd.vmax(chunk_max, values, full)
+                            chunk_min = T.simd.vmin(chunk_min, values, full)
+                        chunk_max = T.simd.vdupv(
+                            T.simd.vcmax(chunk_max, full),
+                            full,
+                            "POS_LOWEST",
+                        )
+                        T.simd.vsts(stats_ub[7], T.simd.vcmin(chunk_min, full), one, "ONEPT_B32")
+                        new_max = T.simd.vmax(previous_max, chunk_max, full)
+                        T.simd.vsts(stats_ub[0], new_max, one, "ONEPT_B32")
+            work_ub[0] = stats_ub[0]
+            work_ub[1] = stats_ub[7]
+            with T.Task():
+                T.copy(
+                    work_ub[:SPLIT_PARTIAL_RECORD_FLOATS],
+                    workspace[
+                        wb + SPLIT_MAX_PARTIAL_OFFSET : wb + SPLIT_MAX_PARTIAL_OFFSET + SPLIT_PARTIAL_RECORD_FLOATS
+                    ],
+                )
+                T.evaluate(T.call_extern("handle", "tl_cross_core_barrier_4"))
+            for ss in T.serial(splits):
+                source_base = (row * splits + ss) * SPLIT_WORK_STRIDE
+                ub_base = ss * SPLIT_WORK_STRIDE
+                T.copy(
+                    workspace[
+                        source_base + SPLIT_MAX_PARTIAL_OFFSET : source_base
+                        + SPLIT_MAX_PARTIAL_OFFSET
+                        + SPLIT_PARTIAL_RECORD_FLOATS
+                    ],
+                    reduce_ub[
+                        ub_base + SPLIT_MAX_PARTIAL_OFFSET : ub_base
+                        + SPLIT_MAX_PARTIAL_OFFSET
+                        + SPLIT_PARTIAL_RECORD_FLOATS
+                    ],
+                )
+            with T.SimtVF(threads=1):
+                global_max = T.alloc_var(T.float32, neg_inf)
+                global_min = T.alloc_var(T.float32, pos_inf)
+                for ss in T.serial(splits):
+                    global_max = T.max(global_max, reduce_ub[ss * SPLIT_WORK_STRIDE + SPLIT_MAX_PARTIAL_OFFSET])
+                    global_min = T.min(global_min, reduce_ub[ss * SPLIT_WORK_STRIDE + SPLIT_MIN_PARTIAL_OFFSET])
+                stats_ub[0] = global_max
+                stats_ub[7] = global_min
             T.device_assert(stats_ub[0] == stats_ub[0], "NaN logits are not supported")
 
             boundary_ub[0] = neg_inf
@@ -387,11 +466,58 @@ def _build_pure_top_p_split(vocab_size: int, splits: int) -> Any:
                 # discarded tail. Mass slots hold the total, budget, lower
                 # bound, three probes, and upper bound, respectively.
                 stats_ub[2] = 0.0
-                for chunk in T.Pipelined(N_CHUNKS, num_stages=NUM_STAGES):
-                    chunk_base = chunk * BD
-                    length = T.min(BD, vocab_size - chunk_base)
-                    load_logits_chunk(logits, row, chunk_base, length, work_ub)
-                    accumulate_top_p_stats(0, length // VL, work_ub, stats_ub, masses_ub)
+                masses_ub[0] = 0.0
+                for kk in T.serial(CHUNKS_PER_SPLIT):
+                    chunk = part_chunk_begin + kk
+                    if chunk < N_CHUNKS:
+                        chunk_base = chunk * BD
+                        length = T.min(BD, vocab_size - chunk_base)
+                        load_logits_chunk(logits, row, chunk_base, length, work_ub)
+                        accumulate_top_p_stats(0, length // VL, work_ub, stats_ub, masses_ub)
+                work_ub[0] = masses_ub[0]
+                work_ub[1] = stats_ub[2]
+                with T.Task():
+                    T.copy(
+                        work_ub[:SPLIT_PARTIAL_RECORD_FLOATS],
+                        workspace[
+                            wb + SPLIT_TOTAL_PARTIAL_OFFSET : wb
+                            + SPLIT_TOTAL_PARTIAL_OFFSET
+                            + SPLIT_PARTIAL_RECORD_FLOATS
+                        ],
+                    )
+                    T.evaluate(T.call_extern("handle", "tl_cross_core_barrier_4"))
+                for ss in T.serial(splits):
+                    source_base = (row * splits + ss) * SPLIT_WORK_STRIDE
+                    ub_base = ss * SPLIT_WORK_STRIDE
+                    T.copy(
+                        workspace[
+                            source_base + SPLIT_TOTAL_PARTIAL_OFFSET : source_base
+                            + SPLIT_TOTAL_PARTIAL_OFFSET
+                            + SPLIT_PARTIAL_RECORD_FLOATS
+                        ],
+                        reduce_ub[
+                            ub_base + SPLIT_TOTAL_PARTIAL_OFFSET : ub_base
+                            + SPLIT_TOTAL_PARTIAL_OFFSET
+                            + SPLIT_PARTIAL_RECORD_FLOATS
+                        ],
+                    )
+                with T.SimtVF(threads=1):
+                    total = T.alloc_var(T.float32, 0.0)
+                    lost = T.alloc_var(T.float32, 0.0)
+                    prev = T.alloc_var(T.float32, 0.0)
+                    addend = T.alloc_var(T.float32, 0.0)
+                    for ss in T.serial(splits):
+                        if ss * CHUNKS_PER_SPLIT < N_CHUNKS:
+                            addend = (
+                                reduce_ub[ss * SPLIT_WORK_STRIDE + SPLIT_TOTAL_PARTIAL_OFFSET]
+                                - reduce_ub[ss * SPLIT_WORK_STRIDE + SPLIT_TOTAL_COMP_OFFSET]
+                                - lost
+                            )
+                            prev = total
+                            total = prev + addend
+                            lost = (total - prev) - addend
+                    masses_ub[0] = total
+                    stats_ub[2] = lost
 
                 # At p=0 retain one maximum, even for very large tied rows.
                 masses_ub[1] = T.if_then_else(
@@ -442,7 +568,6 @@ def _build_pure_top_p_split(vocab_size: int, splits: int) -> Any:
                     and T.cast(search_bounds_ub[1], T.int64) - T.cast(search_bounds_ub[0], T.int64) > 1,
                 )
                 for round_index in T.serial(MAX_SEARCH_ROUNDS):
-                    wb = (row * splits + part) * SPLIT_WORK_STRIDE
                     wslot = (round_index & 1) * 8
                     if search_active:
                         with T.SimdVF():
@@ -497,11 +622,9 @@ def _build_pure_top_p_split(vocab_size: int, splits: int) -> Any:
                                         stats_ub,
                                         masses_ub,
                                     )
-                    T.copy(masses_ub[0:8], workspace[wb + wslot : wb + wslot + 8])
                     with T.Task():
-                        T.ascend_sync_inter_arrive("PIPE_MTE3", 4)
-                    with T.Task():
-                        T.ascend_sync_inter_wait("PIPE_MTE2", 4)
+                        T.copy(masses_ub[0:8], workspace[wb + wslot : wb + wslot + 8])
+                        T.evaluate(T.call_extern("handle", "tl_cross_core_barrier_4"))
                     T.copy(
                         workspace[row * splits * SPLIT_WORK_STRIDE : (row + 1) * splits * SPLIT_WORK_STRIDE],
                         reduce_ub[: splits * SPLIT_WORK_STRIDE],
@@ -605,24 +728,82 @@ def _build_pure_top_p_split(vocab_size: int, splits: int) -> Any:
                             search_bounds_ub[1], T.int64
                         ) - T.cast(search_bounds_ub[0], T.int64) > 1
                 if top_p_active:
+                    boundary_ub[0] = bounds_ub[0]
                     if not partition_done:
                         need_final = False
-                    if partition_done:
-                        boundary_ub[0] = bounds_ub[0]
-                    elif part == 0:
-                        counts_ub[1] = 0
-                        if requested_top_p <= 0.0:
-                            counts_ub[1] = 1
-                        elif bounds_ub[2] > 0.0:
-                            with T.SimtVF(threads=1):
-                                counts_ub[1] = T.max(
-                                    1, T.cast(T.ceil((masses_ub[6] - masses_ub[1]) / bounds_ub[2]), T.int32)
-                                )
 
-                        for chunk_index in T.serial(N_CHUNKS):
-                            # Consume the boundary-tie quota from the highest token
-                            # IDs down, which keeps the retained tie set deterministic.
-                            chunk = N_CHUNKS - 1 - chunk_index
+                # Boundary ties consume the remaining quota from the highest token
+                # IDs down. Exchange the boundary count per split and assign each
+                # split its contiguous share of that quota.
+                tie_path = top_p_active and not partition_done
+                local_equal = T.alloc_var(T.int32, 0)
+                if tie_path:
+                    for kk in T.serial(CHUNKS_PER_SPLIT):
+                        chunk = part * CHUNKS_PER_SPLIT + kk
+                        if chunk < N_CHUNKS:
+                            chunk_base = chunk * BD
+                            length = T.min(BD, vocab_size - chunk_base)
+                            count_boundary_equals(
+                                logits,
+                                row,
+                                chunk_base,
+                                length,
+                                work_ub,
+                                bounds_ub[0],
+                                counts_ub,
+                            )
+                            local_equal = local_equal + counts_ub[0]
+                work_ub[0] = T.cast(local_equal, T.float32)
+                with T.Task():
+                    T.copy(
+                        work_ub[:SPLIT_PARTIAL_RECORD_FLOATS],
+                        workspace[
+                            wb + SPLIT_TIE_COUNT_OFFSET : wb
+                            + SPLIT_TIE_COUNT_OFFSET
+                            + SPLIT_PARTIAL_RECORD_FLOATS
+                        ],
+                    )
+                    T.evaluate(T.call_extern("handle", "tl_cross_core_barrier_4"))
+                if tie_path:
+                    for ss in T.serial(splits):
+                        source_base = (row * splits + ss) * SPLIT_WORK_STRIDE
+                        ub_base = ss * SPLIT_WORK_STRIDE
+                        T.copy(
+                            workspace[
+                                source_base + SPLIT_TIE_COUNT_OFFSET : source_base
+                                + SPLIT_TIE_COUNT_OFFSET
+                                + SPLIT_PARTIAL_RECORD_FLOATS
+                            ],
+                            reduce_ub[
+                                ub_base + SPLIT_TIE_COUNT_OFFSET : ub_base
+                                + SPLIT_TIE_COUNT_OFFSET
+                                + SPLIT_PARTIAL_RECORD_FLOATS
+                            ],
+                        )
+                    counts_ub[1] = 0
+                    if requested_top_p <= 0.0:
+                        counts_ub[1] = 1
+                    elif bounds_ub[2] > 0.0:
+                        with T.SimtVF(threads=1):
+                            counts_ub[1] = T.max(
+                                1, T.cast(T.ceil((masses_ub[6] - masses_ub[1]) / bounds_ub[2]), T.int32)
+                            )
+                    with T.SimtVF(threads=1):
+                        higher_count = T.alloc_var(T.int32, 0)
+                        for ss in T.serial(splits):
+                            if ss > part:
+                                higher_count = higher_count + T.cast(
+                                    reduce_ub[ss * SPLIT_WORK_STRIDE + SPLIT_TIE_COUNT_OFFSET], T.int32
+                                )
+                        counts_ub[1] = T.min(
+                            T.max(0, counts_ub[1] - higher_count),
+                            T.cast(reduce_ub[part * SPLIT_WORK_STRIDE + SPLIT_TIE_COUNT_OFFSET], T.int32),
+                        )
+                    for kk in T.serial(CHUNKS_PER_SPLIT):
+                        # Within a split, consume boundary ties from high token
+                        # IDs down to preserve the deterministic tie rule.
+                        chunk = part * CHUNKS_PER_SPLIT + CHUNKS_PER_SPLIT - 1 - kk
+                        if chunk < N_CHUNKS:
                             chunk_base = chunk * BD
                             chunk_len = T.min(BD, vocab_size - chunk_base)
                             build_top_p_mask(
@@ -637,7 +818,7 @@ def _build_pure_top_p_split(vocab_size: int, splits: int) -> Any:
                                 counts_ub,
                             )
                             T.copy(work_ub[:chunk_len], output[row, chunk_base : chunk_base + chunk_len])
-                        T.device_assert(counts_ub[1] <= 0, "Top-p mask retained fewer boundary ties than requested")
+                    T.device_assert(counts_ub[1] <= 0, "Top-p mask retained fewer boundary ties than requested")
 
             # Restore original logits and materialize the final masked logits.
             # Tie rows already wrote their output from build_top_p_mask.

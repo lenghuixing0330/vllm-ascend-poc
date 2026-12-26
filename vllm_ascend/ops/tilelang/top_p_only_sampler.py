@@ -52,7 +52,11 @@ class TopPOnlyKernel:
         # Small row counts leave most AIV cores idle. Split each row across
         # eight blocks and reduce the search masses through a workspace.
         try:
-            from vllm_ascend.ops.tilelang.top_p_only_split import make_top_p_only_split_jit, supports_vocab_size
+            from vllm_ascend.ops.tilelang.top_p_only_split import (
+                SPLIT_WORK_STRIDE,
+                make_top_p_only_split_jit,
+                supports_vocab_size,
+            )
         except ModuleNotFoundError as exc:
             if exc.name not in {"tile_kernels", "tilelang", "tilelang.ascend", "tilelang.ascend.language"}:
                 raise
@@ -68,13 +72,15 @@ class TopPOnlyKernel:
         output = logits.new_empty(logits.shape)
         rows = logits.shape[0]
         if rows <= 8 and self.vocab_size >= 120000:
+            from vllm_ascend.ops.tilelang.top_p_only_split import SPLIT_WORK_STRIDE
+
             if self._split_executor is None:
                 split_jit = self.split_jit
                 if split_jit is None:
                     return None
                 with torch.npu.device(self.device):
                     self._split_executor = split_jit(self.vocab_size, 8)
-            workspace = logits.new_empty(rows * 8 * 16)
+            workspace = logits.new_empty(rows * 8 * SPLIT_WORK_STRIDE)
             self._split_executor(logits, top_p, output, workspace)
             self._executor = self._split_executor
             return output
