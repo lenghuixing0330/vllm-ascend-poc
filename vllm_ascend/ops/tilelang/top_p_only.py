@@ -454,19 +454,34 @@ def _build_pure_top_p(vocab_size: int) -> Any:
                         search_quartiles_ub[1] = T.cast(quartile + step, T.int32)
                         search_quartiles_ub[2] = T.cast(right - step, T.int32)
                         make_thresholds(search_quartiles_ub, quartiles_ub)
-                        for chunk in T.Pipelined(N_CHUNKS, num_stages=NUM_STAGES):
-                            chunk_base = chunk * BD
-                            length = T.min(BD, vocab_size - chunk_base)
-                            T.copy(logits[row, chunk_base : chunk_base + length], work_ub[:length])
-                            accumulate_top_p_masses(
-                                0,
-                                length // VL,
-                                search_quartiles_ub[4] != 0,
-                                quartiles_ub,
-                                work_ub,
-                                stats_ub,
-                                masses_ub,
-                            )
+                        if search_quartiles_ub[4] != 0:
+                            for chunk in T.Pipelined(N_CHUNKS, num_stages=NUM_STAGES):
+                                chunk_base = chunk * BD
+                                length = T.min(BD, vocab_size - chunk_base)
+                                T.copy(logits[row, chunk_base : chunk_base + length], work_ub[:length])
+                                accumulate_top_p_masses(
+                                    0,
+                                    length // VL,
+                                    True,
+                                    quartiles_ub,
+                                    work_ub,
+                                    stats_ub,
+                                    masses_ub,
+                                )
+                        else:
+                            for chunk in T.Pipelined(N_CHUNKS, num_stages=NUM_STAGES):
+                                chunk_base = chunk * BD
+                                length = T.min(BD, vocab_size - chunk_base)
+                                T.copy(logits[row, chunk_base : chunk_base + length], work_ub[:length])
+                                accumulate_top_p_masses(
+                                    0,
+                                    length // VL,
+                                    False,
+                                    quartiles_ub,
+                                    work_ub,
+                                    stats_ub,
+                                    masses_ub,
+                                )
                         left_hit = masses_ub[3] <= masses_ub[1]
                         middle_hit = masses_ub[4] <= masses_ub[1]
                         right_hit = masses_ub[5] <= masses_ub[1]
