@@ -7,26 +7,30 @@
   become `-inf`; every kept logit is written back bit-for-bit. Unsupported
   inputs leave the existing CANN / PyTorch fallback in place.
 - **Formula**: With `m = max_j x_j`, `w_i = exp(x_i - m)` and `S = sum_i w_i`,
-  let `B = (1 - p) * S` for `0 < p < 1`. The boundary `b` is the largest logit
-  whose strictly-below mass `D(b)` does not exceed `B`. All tokens with
-  `x_i > b` are kept; from the boundary group keep
-  `q = max(1, min(count(x_i == b), ceil((B - D(b)) / exp(b - m))))` tokens,
-  taking the highest token IDs. `p <= 0` keeps one maximum; `p >= 1` disables
-  top-p for that row.
+  let `D(t) = sum(x_i < t) w_i` and `B = (1 - p) * S` for `0 < p < 1`. The
+  boundary `b` satisfies `D(b) <= B < D(next(b))`. All tokens with `x_i > b`
+  are kept. When `w_b > 0`, the number of retained boundary ties is
+  `q = max(1, ceil((D(next(b)) - B) / w_b))`, taking the highest token IDs; in
+  exact arithmetic this is `count(x_i == b) - floor((B - D(b)) / w_b)`. The
+  minimum of one handles positive `p` values whose target mass rounds to zero.
+  `p <= 0` bypasses the search and keeps one highest-ID maximum; `p >= 1`
+  disables top-p for that row.
 - **Algorithm flow**: One `T.Kernel(num_rows)` block owns one row; there are no
-  Cube operations, no split blocks, no workspace and no cross-core sync. A
-  two-stage `T.Pipelined` chunk scan finds the row maximum and min(0,row min)
-  and measures the mass below the FP32 landmarks `-1`, `0`, `1`. Top-p then
-  searches a 32-bit ordered-logit-key interval with three quartile probes per
-  round (two bits per round, at most 16 rounds). Each probe is one SIMD pass
-  over the row; the search narrows the interval and stops when the remaining
-  budget is smaller than one boundary token's weight. If the boundary is
-  separated, a final pipelined pass applies a threshold comparison. Otherwise
-  one SIMD pass per descending chunk counts the boundary ties, a
-  `T.SimtVF(threads=1)` converts the quota to an integer, a prefix scan selects
-  the highest token-ID suffix, and the masked chunk is written directly.
-  Boundary-tie rows need no full-vocabulary mask buffer and no separate final
-  output pass.
+  Cube operations, no split blocks, no workspace and no cross-core sync. The
+  first pipelined scan finds the true row minimum and maximum, and the second
+  computes `S` with FP32 exponentials and cross-chunk Kahan compensation. The
+  initial bracket is `[key(row_min), key(row_max) + 1)` over signed ordered
+  FP32 keys, with no fixed landmarks. If `B > 0`, the first search round adds
+  the candidate `m + log(B / (2 * vocab_size))` as a fourth probe; its measured
+  mass, rather than the approximate logarithm, determines whether it can move
+  either bracket endpoint. Every round uses one vocabulary scan with shared
+  exponentials for all probes. The three regular quartile probes retain the
+  two-bits-per-round, at-most-16-round convergence path. Search stops early
+  when the remaining budget is smaller than one boundary token's weight. If
+  the boundary is separated, a final pass applies a threshold comparison.
+  Otherwise descending chunks count boundary ties, a prefix scan selects the
+  highest token-ID suffix, and each masked chunk is written directly without a
+  full-vocabulary mask buffer or a separate final output pass.
 - **Supported products**: 950PR&950DT Products.
 
 ## Parameters
@@ -34,7 +38,7 @@
 | Parameter | Input/Output/Attribute | Description | Data type | Data format |
 | --- | --- | --- | --- | --- |
 | `logits` | Input | Row-wise logits; `stride(1) == 1`, `stride(0) >= vocab_size` | FP32 | 2D `[num_rows, vocab_size]` |
-| `top_p` | Input | Per-row top-p; values `>= 1` disable the filter, `<= 0` keeps one maximum | FP32 | 1D `[num_rows]`, unit-stride view |
+| `top_p` | Input | Per-row top-p; values `>= 1` disable the filter, `<= 0` keeps one highest-ID maximum | FP32 | 1D `[num_rows]`, `stride(0) >= 1` |
 | `output` | Output | Masked logits, allocated by the wrapper; all kept values match the input bits | FP32 | 2D `[num_rows, vocab_size]` |
 
 ## Constraints
@@ -80,6 +84,10 @@
 
 ## Measured results (Ascend 950, V=129280, p=0.95)
 
+These are historical results from the earlier landmark-based implementation.
+They predate the signed global-key search and count-bound probe and must not be
+used as performance numbers for the current kernel without a fresh measurement.
+
 - After the boundary-tie output fusion and four-stage pipeline change
   (2026-12-26), a same-run 400-case msprof kernel-duration matrix
   (V=32000/129280/151936/248320 x zipf/normal/tail/bf16 x BS=1/8/64/256/512 x
@@ -109,11 +117,15 @@
 pytest -sv tests/e2e/nightly/single_node/ops/tilelang/test_top_p_only.py
 ```
 
-The e2e test sweeps vocabularies 64/320/1024 and p values from `1e-4` to
-`0.9999`, including extreme logit scales, `-inf` rows, fully tied rows, and the
-raw-logit ordering case. It compares masks and retained FP32 bits with
-`torch_npu.npu_top_k_top_p`; top-p permits at most three changed IDs or less
-than 0.5% per row.
+The e2e tests cover vocabularies 64/320/1024 and real model vocabulary sizes
+129280/151936/248320/262208, with `p` from `1e-9` through `1.0`. Cases include
+extreme logit scales, exponential tails, `-inf`, fully tied rows, raw-logit
+ordering, mixed active/inactive rows and multi-chunk boundary ties. Dedicated
+checks require exactly one highest-ID maximum for tiny positive `p`, `p=0` and
+negative direct-call values. CANN comparisons retain the existing three-ID or
+0.5% tolerance, while exact tie tests check the retained IDs. Every TileLang
+call also asserts that the lazy executor ran, so a silent CANN fallback cannot
+make the accuracy tests pass.
 
 ## Example
 

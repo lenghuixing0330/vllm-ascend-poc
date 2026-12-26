@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from unittest.mock import patch
+
 import pytest
 import torch
 import torch_npu
@@ -22,9 +24,21 @@ def _isolated_kernel(monkeypatch):
     monkeypatch.setattr(sampler.TopPOnlyKernel, "_by_device", {})
 
 
-def _assert_matches_cann(logits: torch.Tensor, p: torch.Tensor) -> None:
+def _apply_tilelang(logits: torch.Tensor, p: torch.Tensor) -> torch.Tensor:
+    with patch.object(
+        torch_npu,
+        "npu_top_k_top_p",
+        side_effect=AssertionError("pure top-p fell back to CANN"),
+    ):
+        result = apply_top_k_top_p(logits, None, p)
+    kernel = sampler.TopPOnlyKernel._by_device.get(logits.device)
+    assert kernel is not None and kernel._executor is not None, "pure top-p did not execute the TileLang executor"
+    return result
+
+
+def _assert_matches_cann(logits: torch.Tensor, p: torch.Tensor) -> torch.Tensor:
     expected = torch_npu.npu_top_k_top_p(logits, p=p).cpu()
-    actual = apply_top_k_top_p(logits, None, p)
+    actual = _apply_tilelang(logits, p)
     assert actual is not None
     actual = actual.cpu()
     assert not actual.isnan().any()
@@ -38,15 +52,19 @@ def _assert_matches_cann(logits: torch.Tensor, p: torch.Tensor) -> None:
     assert torch.equal(counts == 0, actual_counts == 0), "top-p changed an empty retain set"
     assert ((changed <= 3) | (changed * 200 < counts)).all(), "top-p mask mismatch"
     assert torch.equal(actual[actual_kept].view(torch.int32), logits.cpu()[actual_kept].view(torch.int32))
+    return actual
 
 
 @pytest.mark.parametrize("vocab_size", [64, 320, 1024])
 def test_top_p_only_accuracy(vocab_size):
     torch.npu.set_device(0)
     device = torch.device("npu", 0)
-    rows = 8
+    rows = 12
     generator = torch.Generator().manual_seed(20261225)
-    p = torch.tensor([1e-4, 0.01, 0.1, 0.5, 0.9, 0.99, 0.999, 0.9999], device=device)
+    p = torch.tensor(
+        [1e-9, 1e-8, 1e-4, 0.01, 0.1, 0.5, 0.9, 0.99, 0.999, 0.9999, 1.0 - 1e-7, 1.0],
+        device=device,
+    )
     for scale in (1e-3, 1.0, 20.0):
         logits = (torch.randn(rows, vocab_size, generator=generator) * scale).to(device)
         _assert_matches_cann(logits, p)
@@ -66,12 +84,60 @@ def test_top_p_only_accuracy(vocab_size):
     _assert_matches_cann(edge, edge_p)
 
 
+@pytest.mark.parametrize("vocab_size", [64, 8256])
+def test_top_p_only_extreme_small_and_nonpositive_p(vocab_size):
+    torch.npu.set_device(0)
+    device = torch.device("npu", 0)
+    logits = torch.full((5, vocab_size), float("-inf"), dtype=torch.float32)
+    logits[0].zero_()
+    logits[1].fill_(1.0)
+    logits[2] = torch.arange(vocab_size, 0, -1, dtype=torch.float32)
+    logits[3].zero_()
+    logits[3, 0] = 20.0
+    logits[3, -1] = 20.0
+    logits[4].zero_()
+    logits[4, 1] = 20.0
+    logits[4, -2] = 20.0
+    p = torch.tensor([1e-9, 1e-8, 1e-9, 0.0, -1.0], dtype=torch.float32)
+
+    actual = _apply_tilelang(logits.to(device), p.to(device)).cpu()
+    expected_indices = [vocab_size - 1, vocab_size - 1, 0, vocab_size - 1, vocab_size - 2]
+    expected_values = [0.0, 1.0, float(vocab_size), 20.0, 20.0]
+    for row, (index, value) in enumerate(zip(expected_indices, expected_values, strict=True)):
+        kept = torch.isfinite(actual[row])
+        assert kept.sum().item() == 1
+        assert kept[index]
+        assert actual[row, index].item() == value
+
+
+@pytest.mark.parametrize("vocab_size", [129280, 151936, 248320, 262208])
+def test_top_p_only_large_vocab_and_multichunk_ties(vocab_size):
+    torch.npu.set_device(0)
+    device = torch.device("npu", 0)
+    rows = 4
+    generator = torch.Generator().manual_seed(20261226)
+    logits = torch.randn(rows, vocab_size, generator=generator) * 20.0
+    logits[1].zero_()
+    tail = torch.empty(vocab_size).exponential_(1.0 / 0.4, generator=generator)
+    logits[2] = 50.0 - tail
+    logits[3].fill_(float("-inf"))
+    logits[3, ::8] = torch.randn((vocab_size + 7) // 8, generator=generator)
+    p = torch.tensor([0.9, 0.5, 0.9999, 1.0], device=device)
+
+    actual = _assert_matches_cann(logits.to(device), p)
+    tie_kept = torch.isfinite(actual[1])
+    first_kept = vocab_size - vocab_size // 2
+    assert tie_kept.sum().item() == vocab_size // 2
+    assert not tie_kept[:first_kept].any()
+    assert tie_kept[first_kept:].all()
+
+
 def test_top_p_only_keeps_high_token_ids_on_ties():
     torch.npu.set_device(0)
     device = torch.device("npu", 0)
     logits = torch.zeros((1, 1024), dtype=torch.float32, device=device)
     p = torch.tensor([0.5], device=device)
-    actual = apply_top_k_top_p(logits, None, p)
+    actual = _apply_tilelang(logits, p)
     assert actual is not None
     expected = torch_npu.npu_top_k_top_p(logits, p=p)
     torch.testing.assert_close(actual.cpu(), expected.cpu(), rtol=0, atol=0)
@@ -87,7 +153,7 @@ def test_top_p_only_orders_raw_logits_before_breaking_ties():
     logits[:, :3] = torch.tensor([[10.0, high, 1.0], [10.0, 1.0, high], [10.0, 1.0, 1.0]])
     logits = logits.to(device)
     p = torch.full((3,), 0.9998, dtype=torch.float32, device=device)
-    actual = apply_top_k_top_p(logits, None, p)
+    actual = _apply_tilelang(logits, p)
     assert actual is not None
     expected = torch_npu.npu_top_k_top_p(logits, p=p)
     torch.testing.assert_close(actual.cpu(), expected.cpu(), rtol=0, atol=0)

@@ -399,6 +399,9 @@ def _build_pure_top_p(vocab_size: int) -> Any:
                 masses_ub[2] = 0.0
                 masses_ub[6] = masses_ub[0]
                 bounds_ub[0] = stats_ub[7]
+                if requested_top_p <= 0.0:
+                    search_bounds_ub[0] = max_key
+                    bounds_ub[0] = stats_ub[0]
                 with T.SimdVF():
                     full = T.simd.pset(FP32_BITS)
                     one = T.simd.pset(FP32_BITS, "PAT_VL1")
@@ -423,7 +426,7 @@ def _build_pure_top_p(vocab_size: int) -> Any:
                             search_quartiles_ub[3] = count_bound_key
                             search_quartiles_ub[4] = 1
                 # Stop if the discard budget cannot cover even one candidate at the floor.
-                partition_done = T.alloc_var(T.bool, masses_ub[0] <= 0.0)
+                partition_done = T.alloc_var(T.bool, requested_top_p > 0.0 and masses_ub[0] <= 0.0)
                 search_active = T.alloc_var(
                     T.bool,
                     not partition_done
@@ -553,10 +556,12 @@ def _build_pure_top_p(vocab_size: int) -> Any:
                     boundary_ub[0] = bounds_ub[0]
                 else:
                     counts_ub[1] = 0
-                    if bounds_ub[2] > 0.0:
+                    if requested_top_p <= 0.0:
+                        counts_ub[1] = 1
+                    elif bounds_ub[2] > 0.0:
                         with T.SimtVF(threads=1):
                             counts_ub[1] = T.max(
-                                0, T.cast(T.ceil((masses_ub[6] - masses_ub[1]) / bounds_ub[2]), T.int32)
+                                1, T.cast(T.ceil((masses_ub[6] - masses_ub[1]) / bounds_ub[2]), T.int32)
                             )
 
                     for chunk_index in T.serial(N_CHUNKS):
