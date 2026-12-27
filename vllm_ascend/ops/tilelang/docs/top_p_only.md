@@ -15,8 +15,14 @@
   minimum of one handles positive `p` values whose target mass rounds to zero.
   `p <= 0` bypasses the search and keeps one highest-ID maximum; `p >= 1`
   disables top-p for that row.
-- **Algorithm flow**: One `T.Kernel(num_rows)` block owns one row; there are no
-  Cube operations, no split blocks, no workspace and no cross-core sync. The
+- **Algorithm flow**: For `num_rows <= 8` and `vocab_size >= 120000`, each row
+  is split across eight blocks; every block owns a disjoint balanced segment
+  aligned to the vector accumulation group. A 48-float workspace per split
+  merges partial max/min, total/compensated mass and boundary-equality counts
+  through three cross-core barriers. Larger batches and smaller vocabularies
+  use one `T.Kernel(num_rows)` block per row without workspace or cross-core
+  sync. Both paths share the same scan, search and mask macros. There are no
+  Cube operations. The
   first pipelined scan finds the true row minimum and maximum, and the second
   computes `S` with FP32 exponentials and cross-chunk Kahan compensation. The
   initial bracket is `[key(row_min), key(row_max) + 1)` over signed ordered
@@ -46,7 +52,9 @@
 - `vocab_size >= 64` and `vocab_size % 64 == 0`; the row-local chunk size is
   `min(8192, max(64, next_power_of_2(vocab_size)))`. `supports_vocab_size`
   checks that one chunk and the scalar state fit in UB before a compile key is
-  requested. Up to four pipeline stages are chosen from the remaining UB.
+  requested. Up to four pipeline stages are chosen from the remaining UB. The
+  split path additionally requires `num_rows <= 8` and `vocab_size >= 120000`;
+  its per-split workspace is `rows * 8 * 48` FP32 elements.
 - `logits` must be FP32; any other dtype, a non-2D tensor, a non-unit inner
   stride, overlapping/non-dense rows, a wrong `top_p` dtype/shape/device or a
   missing owner makes `try_apply_top_p_only` return `None` without touching
@@ -54,11 +62,14 @@
 - `-inf` logits are valid and receive zero weight. NaN logits fail
   `T.device_assert`. Boundary ties always use the highest token IDs, matching
   `torch_npu.npu_top_k_top_p` and the stable sorted reference.
-- Compile key is `vocab_size` only. `num_rows`, row strides and the per-row
-  `top_p` values remain dynamic. `TopPOnlyKernel` caches one lazy executor per
-  device and vocabulary; a per-call mismatch with that vocabulary declines the
-  call. The wrapper is shared across devices only through the
-  `TopPOnlyKernel._by_device` map, which owns one instance per device.
+- The compile specialization is `(vocab_size, variant)`: `rows <= 8` with
+  `vocab_size >= 120000` selects the fixed eight-way split, every other call
+  selects the single-block variant. `num_rows`, row strides and the per-row
+  `top_p` values remain dynamic within a variant. `TopPOnlyKernel` caches one
+  lazy single-block and one lazy split executor per device and vocabulary; a
+  per-call mismatch with that vocabulary declines the call. The wrapper is
+  shared across devices only through the `TopPOnlyKernel._by_device` map, which
+  owns one instance per device.
 - Eligibility is checked before use: Ascend 950 `SUPPORT_TILELANG` capability,
   TileLang + `tile_kernels` availability and registered triton override, then
   the FP32/shape/stride conditions above. The fallback path is reached exactly
@@ -75,8 +86,9 @@
 - **Origin**: the pure top-p path of vllm-ascend PR #26255, itself adapted from
   DeepInfer and vllm-ascend PR #25407's sort-free top-p search.
 - **Differences**:
-    - no top-k arguments, candidate cache, `has_top_k` branches, split blocks
-      or workspace: this operator only implements pure top-p;
+    - no top-k arguments, candidate cache or `has_top_k` branches: this
+      operator only implements pure top-p; its small-row split path uses a
+      per-split workspace and cross-core barriers;
     - it replaces only the pure top-p path; combined filtering keeps the
       existing path untouched;
     - threshold probes work on ordered FP32 keys with quantile narrowing and

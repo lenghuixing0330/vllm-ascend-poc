@@ -49,6 +49,7 @@ and resolves per-device kernels without storing them in the context.
 | Module | Purpose |
 | --- | --- |
 | [ascend_jit_warmup.py](ascend_jit_warmup.py) | Ascend `VllmTileLangJitKernel` adapter with NPU device ownership and ACL Graph capture checks. |
+| [top_p_only_common.py](top_p_only_common.py) | Shared pure top-p constants, UB layout, inclusive scan and macros used by the single-block and split kernels. |
 
 ## Operators
 
